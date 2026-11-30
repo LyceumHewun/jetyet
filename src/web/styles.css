@@ -2683,11 +2683,6 @@ legend {
   .expanded-chips-scroll {
     max-height: 180px;
   }
-  .overview-kpis {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .overview-main-grid,
-  .overview-bottom-grid,
   .activity-triage-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2735,8 +2730,7 @@ legend {
   .entity-grid,
   .spatial-grid,
   .templates-grid,
-  .diff-grid,
-  .overview-kpis {
+  .diff-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .op-row {
@@ -3971,21 +3965,23 @@ body > .os-scrollbar.os-theme-jetyet {
 
 /* Overview Dashboard */
 .overview-stack {
+  container: overview / inline-size;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
 }
 .overview-kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-4);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(var(--space-2), 2cqi, var(--space-4));
 }
 .overview-kpi-card {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-2);
-  padding: var(--space-4) var(--space-5);
+  padding: clamp(var(--space-3), 2.5cqi, var(--space-4))
+    clamp(var(--space-3), 2.5cqi, var(--space-5));
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -4007,11 +4003,19 @@ body > .os-scrollbar.os-theme-jetyet {
   width: 100%;
   gap: var(--space-2);
 }
+.overview-kpi-head svg {
+  flex-shrink: 0;
+}
+.overview-kpi-head .kpi-label {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
 .overview-kpi-val {
   font-size: var(--text-2xl);
   font-weight: 700;
   line-height: 1.2;
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 .overview-kpi-sub {
   font-size: var(--text-sm);
@@ -4019,20 +4023,20 @@ body > .os-scrollbar.os-theme-jetyet {
 }
 .overview-main-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(290px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
   align-items: stretch;
 }
 .overview-bottom-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
   align-items: stretch;
 }
 .overview-traffic-panel,
 .overview-cp-panel,
 .overview-list-panel {
-  padding: var(--space-5);
+  padding: clamp(var(--space-3), 2.5cqi, var(--space-5));
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -4054,12 +4058,59 @@ body > .os-scrollbar.os-theme-jetyet {
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+  min-inline-size: 0;
+}
+.overview-panel-controls .segmented-control {
+  flex-wrap: wrap;
+}
+.overview-stack .segmented-control button:focus-visible {
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .overview-stack .segmented-control button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+.overview-traffic-panel .chart-title-group {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.overview-traffic-panel .chart-legends {
+  flex-wrap: wrap;
+}
+.overview-traffic-panel .chart,
+.overview-traffic-panel .chart-placeholder {
+  block-size: clamp(12rem, 28cqi, 17rem);
+  min-block-size: 0;
+}
+.overview-traffic-panel .chart-placeholder {
+  flex: none;
+  text-align: center;
+}
+.overview-traffic-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  color: var(--ink);
+  font-size: var(--text-sm);
 }
 .overview-cp-title {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+}
+.overview-cp-title .status-dot {
+  flex-shrink: 0;
+}
+.overview-cp-title > div,
+.overview-cp-meta > div {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 .overview-cp-body {
   display: flex;
@@ -4213,7 +4264,7 @@ body > .os-scrollbar.os-theme-jetyet {
 .overview-top-val {
   font-size: var(--text-xs);
   color: var(--ink);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .overview-top-track {
   height: 5px;
@@ -4235,6 +4286,25 @@ body > .os-scrollbar.os-theme-jetyet {
 }
 .overview-top-track i.danger {
   background: var(--danger);
+}
+
+@container overview (inline-size < 16rem) {
+  .overview-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container overview (inline-size >= 46rem) {
+  .overview-bottom-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container overview (inline-size >= 57rem) {
+  .overview-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .overview-main-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+  }
 }
 
 /* Activity Triage & Paginated History */

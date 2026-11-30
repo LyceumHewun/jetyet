@@ -45,14 +45,16 @@ function templateSummary(t: Entity) {
 function portalTraffic(s: Store, user: Entity) {
   const current = usage(s, user);
   const hour = 3600000;
+  const minute = 60000;
   const now = Date.now();
   const start = Math.floor(now / hour) * hour - 23 * hour;
   const rows = s.db
     .query<
-      { at: number; inbound: number; outbound: number },
+      { at: number; lastSampleAt: number; inbound: number; outbound: number },
       [number, number, string, number, number]
     >(
       `SELECT (at / ?) * ? AS at,
+              MAX(samples.at) AS lastSampleAt,
               SUM(inbound) AS inbound,
               SUM(outbound) AS outbound
        FROM samples
@@ -61,11 +63,20 @@ function portalTraffic(s: Store, user: Entity) {
        ORDER BY 1`,
     )
     .all(hour, hour, user.id, start, now);
-  const byHour = new Map(rows.map((row) => [row.at, row]));
+  const latestHour = rows.at(-1)?.at;
+  const byHour = new Map(
+    rows.map(({ lastSampleAt, ...row }) => [
+      row.at,
+      {
+        ...row,
+        durationMs: row.at === latestHour ? lastSampleAt - row.at + minute : hour,
+      },
+    ]),
+  );
   const samples = rows.length
     ? Array.from({ length: 24 }, (_, index) => {
         const at = start + index * hour;
-        return byHour.get(at) ?? { at, inbound: 0, outbound: 0 };
+        return byHour.get(at) ?? { at, inbound: 0, outbound: 0, durationMs: hour };
       })
     : [];
   return {

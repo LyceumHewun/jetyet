@@ -478,33 +478,62 @@ export function registerOperationsRoutes({
     });
   });
 
+  const MINUTE = 60_000;
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
   const BUCKET_LADDER = [
-    60_000,
+    MINUTE,
     300_000,
     900_000,
-    3_600_000,
+    HOUR,
     7_200_000,
     21_600_000,
-    86_400_000,
+    DAY,
   ] as const;
+  const sampledUntil = `MAX(at + CASE resolution
+    WHEN 'day' THEN ${DAY} WHEN 'hour' THEN ${HOUR} ELSE ${MINUTE} END)`;
+  const sampleResolutions = "resolution IN ('minute', 'hour', 'day')";
+  type TrafficRow = {
+    at: number;
+    sampledUntil: number | null;
+    inbound: number | null;
+    outbound: number | null;
+  };
+  type BucketQueryParams = [number, number, string, number, number, number];
 
   function pickBucket(start: number, end: number, rawMaxPoints?: string) {
     const now = Date.now(),
-      cutoffHour = now - 30 * 86400000 - 600000,
-      cutoffDay = now - 365 * 86400000 - 3600000;
+      cutoffHour = now - 30 * DAY - 10 * MINUTE,
+      cutoffDay = now - 365 * DAY - HOUR;
     const minBucket =
-      start < cutoffDay ? 86_400_000 : start < cutoffHour ? 3_600_000 : 60_000;
+      start < cutoffDay ? DAY : start < cutoffHour ? HOUR : MINUTE;
     const parsedMax = rawMaxPoints ? Number(rawMaxPoints) : 180;
     const maxPoints = Number.isFinite(parsedMax)
       ? Math.max(24, Math.min(360, Math.floor(parsedMax)))
       : 180;
     const span = end - start;
-    const bucket =
+    return (
       BUCKET_LADDER.find((b) => b >= minBucket && span / b <= maxPoints) ??
-      86_400_000;
-    const resolution =
-      bucket >= 86_400_000 ? "day" : bucket >= 3_600_000 ? "hour" : "minute";
-    return { bucket, resolution };
+      Math.ceil(span / maxPoints / DAY) * DAY
+    );
+  }
+
+  function withTrafficDuration(rows: TrafficRow[], start: number, bucket: number) {
+    // Counter deltas are stored in whole minute slots or retained rollups.
+    const firstSlot = Math.ceil(start / MINUTE) * MINUTE;
+    const latestTrafficIndex = rows.findLastIndex((row) => row.sampledUntil !== null);
+    return rows.map(({ sampledUntil, ...row }, index) => {
+      const bucketEnd = row.at + bucket;
+      // A new minute can start before its traffic sample is written.
+      const observedEnd =
+        index === latestTrafficIndex && sampledUntil !== null
+          ? Math.min(bucketEnd, sampledUntil)
+          : bucketEnd;
+      return {
+        ...row,
+        durationMs: observedEnd - Math.max(row.at, firstSlot),
+      };
+    });
   }
 
   app.get("/api/history/:id", (c) => {
@@ -516,28 +545,31 @@ export function registerOperationsRoutes({
       end = Number(c.req.query("end") || Date.now());
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)
       throw Error("Invalid time range");
-    const { bucket, resolution } = pickBucket(
-      start,
-      end,
-      c.req.query("maxPoints"),
-    );
+    const bucket = pickBucket(start, end, c.req.query("maxPoints"));
     const includeEvents = c.req.query("includeEvents") !== "0";
     const hasHostMetrics = isControlPlane || target?.kind === "host";
-    const samples = hasHostMetrics
+    const rows = hasHostMetrics
       ? s.db
-          .query(
-            `SELECT CAST(at/? AS INTEGER)*? AS at,SUM(inbound) FILTER (WHERE traffic_available = 1) AS inbound,SUM(outbound) FILTER (WHERE traffic_available = 1) AS outbound,ROUND(SUM(cpu*metric_count)/NULLIF(SUM(metric_count),0),1) AS cpu,ROUND(SUM(memory*metric_count)/NULLIF(SUM(metric_count),0),1) AS memory,ROUND(SUM(disk*metric_count)/NULLIF(SUM(metric_count),0),1) AS disk,ROUND(CAST(SUM(successes) AS REAL)/NULLIF(SUM(observations),0),4) AS reachable,ROUND(MAX(cpu_max),1) AS cpu_max,ROUND(MAX(memory_max),1) AS memory_max,ROUND(MAX(disk_max),1) AS disk_max,SUM(observations) AS observations,SUM(successes) AS successes FROM samples WHERE entity=? AND at>=? AND at<=? GROUP BY CAST(at/? AS INTEGER) ORDER BY at`,
+          .query<TrafficRow, BucketQueryParams>(
+            `SELECT CAST(at/? AS INTEGER)*? AS at,
+                    ${sampledUntil} FILTER (WHERE traffic_available = 1) AS sampledUntil,
+                    SUM(inbound) FILTER (WHERE traffic_available = 1) AS inbound,
+                    SUM(outbound) FILTER (WHERE traffic_available = 1) AS outbound,
+                    ROUND(SUM(cpu*metric_count)/NULLIF(SUM(metric_count),0),1) AS cpu,ROUND(SUM(memory*metric_count)/NULLIF(SUM(metric_count),0),1) AS memory,ROUND(SUM(disk*metric_count)/NULLIF(SUM(metric_count),0),1) AS disk,ROUND(CAST(SUM(successes) AS REAL)/NULLIF(SUM(observations),0),4) AS reachable,ROUND(MAX(cpu_max),1) AS cpu_max,ROUND(MAX(memory_max),1) AS memory_max,ROUND(MAX(disk_max),1) AS disk_max,SUM(observations) AS observations,SUM(successes) AS successes
+             FROM samples WHERE entity=? AND ${sampleResolutions} AND at>=? AND at<=?
+             GROUP BY CAST(at/? AS INTEGER) ORDER BY at`,
           )
           .all(bucket, bucket, id, start, end, bucket)
       : s.db
-          .query(
-            `SELECT CAST(at/? AS INTEGER)*? AS at,SUM(inbound) AS inbound,SUM(outbound) AS outbound FROM samples WHERE entity=? AND at>=? AND at<=? GROUP BY CAST(at/? AS INTEGER) ORDER BY at`,
+          .query<TrafficRow, BucketQueryParams>(
+            `SELECT CAST(at/? AS INTEGER)*? AS at,${sampledUntil} AS sampledUntil,
+                    SUM(inbound) AS inbound,SUM(outbound) AS outbound
+             FROM samples WHERE entity=? AND ${sampleResolutions} AND at>=? AND at<=?
+             GROUP BY CAST(at/? AS INTEGER) ORDER BY at`,
           )
           .all(bucket, bucket, id, start, end, bucket);
     return c.json({
-      samples,
-      resolution,
-      bucketMs: bucket,
+      samples: withTrafficDuration(rows, start, bucket),
       events: includeEvents
         ? s.db
             .query(
@@ -554,17 +586,21 @@ export function registerOperationsRoutes({
       end = Number(c.req.query("end") || Date.now());
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)
       throw Error("Invalid time range");
-    const { bucket, resolution } = pickBucket(
-      start,
-      end,
-      c.req.query("maxPoints") || "96",
-    );
+    const bucket = pickBucket(start, end, c.req.query("maxPoints") || "96");
     const kind = scope === "users" ? "user" : "host";
-    const samples = s.db
-      .query(
-        `SELECT CAST(sm.at/? AS INTEGER)*? AS at,SUM(sm.inbound) AS inbound,SUM(sm.outbound) AS outbound FROM samples sm INNER JOIN entities e ON e.id = sm.entity WHERE e.kind=? AND sm.at>=? AND sm.at<=? GROUP BY CAST(sm.at/? AS INTEGER) ORDER BY at`,
+    // Keep the scope filter before the indexed sample lookups.
+    const rows = s.db
+      .query<TrafficRow, BucketQueryParams>(
+        `SELECT CAST(at/? AS INTEGER)*? AS at,${sampledUntil} AS sampledUntil,
+                SUM(inbound) AS inbound,SUM(outbound) AS outbound
+         FROM entities e CROSS JOIN samples ON samples.entity=e.id
+         WHERE e.kind=? AND ${sampleResolutions} AND at>=? AND at<=?
+         GROUP BY CAST(at/? AS INTEGER) ORDER BY at`,
       )
       .all(bucket, bucket, kind, start, end, bucket);
-    return c.json({ samples, resolution, bucketMs: bucket });
+    return c.json({
+      samples: withTrafficDuration(rows, start, bucket),
+      bucketMs: bucket,
+    });
   });
 }

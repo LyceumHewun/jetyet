@@ -38,7 +38,7 @@ export type PortalTraffic = {
   direction: "in" | "out" | "both";
   periodStart: number;
   nextReset: number;
-  samples: { at: number; inbound: number; outbound: number }[];
+  samples: { at: number; inbound: number; outbound: number; durationMs: number }[];
 };
 
 export type PortalTemplateDetail = PortalTemplateSummary & {

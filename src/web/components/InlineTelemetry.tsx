@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, bucketUnitSuffix, fmt, formatUptime, when } from "../client";
+import { api, fmt, formatTrafficRate, formatUptime, trafficRate, when } from "../client";
 import type { Row } from "../types";
 import { MiniBar, QuotaBar, RingMeter } from "./meters";
 import { SegmentedControl } from "./primitives";
@@ -23,8 +23,6 @@ export function InlineTelemetry({
 }) {
   const [metric, setMetric] = useState<"traffic" | "resources">("traffic");
   const [samples, setSamples] = useState<Row[]>([]);
-  const [resolution, setResolution] = useState<string>("hour");
-  const [bucketMs, setBucketMs] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -42,8 +40,6 @@ export function InlineTelemetry({
       .then((res) => {
         if (!cancelled) {
           setSamples(res.samples || []);
-          setResolution(res.resolution || "hour");
-          setBucketMs(typeof res.bucketMs === "number" ? res.bucketMs : undefined);
           setLoading(false);
         }
       })
@@ -76,7 +72,6 @@ export function InlineTelemetry({
   const hasResources =
     isHostLike && samples.some((p) => p.cpu !== null && p.cpu !== undefined);
   const showResources = metric === "resources" && hasResources;
-  const unitSuffix = bucketUnitSuffix(bucketMs, resolution);
   const uptimeText = formatUptime(entity.uptime);
 
   const inbound = entity.usage?.inbound || 0;
@@ -213,7 +208,7 @@ export function InlineTelemetry({
             <strong>
               {metric === "resources" && hasResources
                 ? translate("Resources (%)")
-                : translate("Traffic (MiB{0})", unitSuffix)}
+                : translate("Traffic (Mib/s)")}
             </strong>
             <div className="chart-legends">
               {metric === "resources" && hasResources ? (
@@ -358,10 +353,9 @@ export function InlineTelemetry({
                 <AreaChart
                   margin={{ top: 6, right: 28, left: -4, bottom: 0 }}
                   data={samples.map((p) => ({
-                    ...p,
-                    time: when(p.at),
-                    inMiB: p.inbound == null ? null : p.inbound / 1024 ** 2,
-                    outMiB: p.outbound == null ? null : p.outbound / 1024 ** 2,
+                    at: p.at,
+                    inRate: trafficRate(p.inbound, p.durationMs),
+                    outRate: trafficRate(p.outbound, p.durationMs),
                   }))}
                 >
                   <CartesianGrid
@@ -370,7 +364,8 @@ export function InlineTelemetry({
                     vertical={false}
                   />
                   <XAxis
-                    dataKey="time"
+                    dataKey="at"
+                    tickFormatter={when}
                     stroke="var(--border)"
                     tick={{ fontSize: 10, fill: "var(--muted)" }}
                     minTickGap={64}
@@ -378,7 +373,8 @@ export function InlineTelemetry({
                   <YAxis
                     stroke="var(--border)"
                     tick={{ fontSize: 10, fill: "var(--muted)" }}
-                    width={42}
+                    width={64}
+                    tickFormatter={formatTrafficRate}
                   />
                   <Tooltip
                     contentStyle={{
@@ -389,23 +385,24 @@ export function InlineTelemetry({
                       fontSize: "12px",
                     }}
                     labelStyle={{ color: "var(--muted)" }}
+                    labelFormatter={(label) => when(Number(label))}
                     formatter={(value: any, name: any) => [
                       typeof value === "number"
-                        ? `${formatNumber(value, 2)} MiB`
+                        ? `${formatTrafficRate(value)} Mib/s`
                         : value,
                       name,
                     ]}
                   />
                   <Area
-                    dataKey="outMiB"
-                    name={translate("Outbound MiB{0}", unitSuffix)}
+                    dataKey="outRate"
+                    name={translate("Outbound")}
                     stroke="var(--accent)"
                     fill="var(--accent-soft)"
                     isAnimationActive={false}
                   />
                   <Area
-                    dataKey="inMiB"
-                    name={translate("Inbound MiB{0}", unitSuffix)}
+                    dataKey="inRate"
+                    name={translate("Inbound")}
                     stroke="var(--good)"
                     fill="var(--good-soft)"
                     isAnimationActive={false}

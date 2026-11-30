@@ -271,28 +271,59 @@ export function SegmentedControl<T extends string>({
   value,
   options,
   onChange,
+  label,
   fullWidth = false,
 }: {
   value: T;
   options: readonly [T, string][];
   onChange: (value: T) => void;
+  label?: string;
   fullWidth?: boolean;
 }) {
+  const [focused, setFocused] = useState<T | null>(null);
   return (
     <div
       className={"segmented-control" + (fullWidth ? " full-width" : "")}
       role="tablist"
+      aria-label={label}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
+      }}
     >
-      {options.map(([v, label]) => (
+      {options.map(([v, optionLabel], index) => (
         <button
           key={v}
           type="button"
           role="tab"
           aria-selected={value === v}
+          tabIndex={(focused ?? value) === v ? 0 : -1}
           className={value === v ? "selected" : ""}
+          onFocus={() => setFocused(v)}
+          onKeyDown={(event) => {
+            let next: number;
+            switch (event.key) {
+              case "ArrowLeft":
+                next = (index - 1 + options.length) % options.length;
+                break;
+              case "ArrowRight":
+                next = (index + 1) % options.length;
+                break;
+              case "Home":
+                next = 0;
+                break;
+              case "End":
+                next = options.length - 1;
+                break;
+              default:
+                return;
+            }
+            event.preventDefault();
+            const target = event.currentTarget.parentElement?.children[next];
+            if (target instanceof HTMLButtonElement) target.focus();
+          }}
           onClick={() => onChange(v)}
         >
-          {label}
+          {optionLabel}
         </button>
       ))}
     </div>

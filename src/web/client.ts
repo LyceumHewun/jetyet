@@ -74,24 +74,18 @@ export function formatUptime(seconds?: number | null): string {
     : translate("{0}m", Math.max(1, mins));
 }
 
-export function bucketUnitSuffix(
-  bucketMs?: number,
-  resolution?: string,
-): string {
-  if (bucketMs && Number.isFinite(bucketMs)) {
-    if (bucketMs >= 86_400_000) return translate("/day");
-    if (bucketMs >= 3_600_000) {
-      const hours = Math.round(bucketMs / 3_600_000);
-      return hours === 1 ? translate("/hr") : translate("/{0}h", hours);
-    }
-    const mins = Math.max(1, Math.round(bucketMs / 60_000));
-    return mins === 1 ? translate("/min") : translate("/{0}m", mins);
-  }
-  return resolution === "day"
-    ? translate("/day")
-    : resolution === "hour"
-      ? translate("/hr")
-      : translate("/min");
+export function trafficRate(bytes: number, durationMs: number): number;
+export function trafficRate(bytes: number | null, durationMs: number): number | null;
+export function trafficRate(bytes: number | null, durationMs: number) {
+  return bytes == null ? null : (bytes * 8_000) / (durationMs * 2 ** 20);
+}
+
+export function formatTrafficRate(value: number) {
+  if (value > 0 && value < 0.000001) return "<0.000001";
+  const decimals = value > 0
+    ? Math.min(6, Math.max(2, 1 - Math.floor(Math.log10(value))))
+    : 0;
+  return formatNumber(value, decimals);
 }
 
 export function directionMeta(dir?: string): { short: string; label: string } {

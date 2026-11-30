@@ -8,24 +8,27 @@ import {
   Server,
   Users,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Area,
   AreaChart,
   CartesianGrid,
+  Dot,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
+  type DotItemDotProps,
 } from "recharts";
 import {
   amount,
   api,
-  bucketUnitSuffix,
   fmt,
+  formatTrafficRate,
   formatUptime,
   readTelemetryRange,
   subscribeTelemetryRange,
+  trafficRate,
   when,
   writeTelemetryRange,
 } from "../client";
@@ -34,6 +37,26 @@ import { alertLabel } from "../labels";
 import type { Row, State } from "../types";
 import { MiniBar } from "./meters";
 import { Badge, Button, Chip, SegmentedControl } from "./primitives";
+
+type TrafficScope = "hosts" | "users";
+type TrafficSample = {
+  at: number;
+  inbound: number;
+  outbound: number;
+  durationMs: number;
+};
+type TrafficSnapshot = {
+  scope: TrafficScope;
+  rangeMs: number;
+  start: number;
+  end: number;
+  bucketMs: number;
+  samples: TrafficSample[];
+};
+
+function isolatedTrafficDot({ payload, cx, cy, stroke }: DotItemDotProps) {
+  return payload.isolated ? <Dot cx={cx} cy={cy} r={2} fill={stroke} /> : null;
+}
 
 export function Overview({
   state,
@@ -58,7 +81,7 @@ export function Overview({
   onInspectUser: (userId: string) => void;
   onInspectControlPlane: () => void;
 }) {
-  const [scope, setScope] = useState<"hosts" | "users">("hosts");
+  const [scope, setScope] = useState<TrafficScope>("hosts");
   const [range, setRangeState] = useState<string>(readTelemetryRange);
   const setRange = (next: string) => {
     setRangeState(next);
@@ -66,22 +89,21 @@ export function Overview({
   };
   useEffect(() => subscribeTelemetryRange(setRangeState), []);
   const [topTab, setTopTab] = useState<"hosts" | "users">("hosts");
-  const [samples, setSamples] = useState<Row[]>([]);
-  const [resolution, setResolution] = useState("hour");
-  const [bucketMs, setBucketMs] = useState<number | undefined>(undefined);
-  const [loading, setLoading] = useState(true);
+  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
+  const [trafficFailed, setTrafficFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const rangeMs = Number(range) * 3_600_000;
 
   useEffect(() => {
     let cancelled = false;
     let activeController: AbortController | null = null;
 
-    const load = (isInitial: boolean) => {
+    const load = () => {
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
       const end = Date.now();
-      const start = end - Number(range) * 3600000;
-      if (isInitial) setLoading(true);
+      const start = end - rangeMs;
       api(
         `overview/traffic?scope=${scope}&start=${start}&end=${end}&maxPoints=96`,
         "GET",
@@ -90,12 +112,15 @@ export function Overview({
       )
         .then((res) => {
           if (!cancelled && activeController === controller) {
-            setSamples(res.samples || []);
-            setResolution(res.resolution || "hour");
-            setBucketMs(
-              typeof res.bucketMs === "number" ? res.bucketMs : undefined,
-            );
-            setLoading(false);
+            setTraffic({
+              scope,
+              rangeMs,
+              start,
+              end,
+              bucketMs: res.bucketMs,
+              samples: res.samples,
+            });
+            setTrafficFailed(false);
           }
         })
         .catch((err) => {
@@ -104,25 +129,76 @@ export function Overview({
             activeController === controller &&
             err?.name !== "AbortError"
           ) {
-            if (isInitial) setSamples([]);
-            setLoading(false);
+            setTrafficFailed(true);
           }
         });
     };
 
-    load(true);
-    const timer = setInterval(() => load(false), 30000);
+    setTrafficFailed(false);
+    load();
+    const timer = setInterval(load, rangeMs >= 7 * 86_400_000 ? 300_000 : 30_000);
     return () => {
       cancelled = true;
       clearInterval(timer);
       activeController?.abort();
     };
-  }, [scope, range]);
+  }, [scope, rangeMs, retryCount]);
 
   const now = Date.now();
-  const unitSuffix = bucketUnitSuffix(bucketMs, resolution);
-  const rangeOut = samples.reduce((sum, p) => sum + (p.outbound || 0), 0);
-  const rangeIn = samples.reduce((sum, p) => sum + (p.inbound || 0), 0);
+  const currentTraffic =
+    traffic?.scope === scope && traffic.rangeMs === rangeMs ? traffic : null;
+  const loading = !currentTraffic && !trafficFailed;
+  const { chartData, rangeIn, rangeOut, timeDomain, timeTicks } = useMemo(() => {
+    const chartData: {
+      at: number;
+      inRate: number | null;
+      outRate: number | null;
+      isolated?: boolean;
+    }[] = [];
+    let rangeIn = 0;
+    let rangeOut = 0;
+    let timeDomain: [number, number] | undefined;
+    let timeTicks: number[] | undefined;
+    if (currentTraffic) {
+      const { samples, bucketMs, start, end } = currentTraffic;
+      const firstBucket = Math.floor(start / bucketMs) * bucketMs;
+      timeDomain = [firstBucket, end];
+      timeTicks = Array.from(
+        { length: 7 },
+        (_, index) => firstBucket + ((end - firstBucket) * index) / 6,
+      );
+      samples.forEach((sample, index) => {
+        const prev = samples[index - 1];
+        const next = samples[index + 1];
+        const gapBefore = !prev || sample.at - prev.at > bucketMs;
+        const gapAfter = !next || next.at - sample.at > bucketMs;
+        if (prev && gapBefore) {
+          chartData.push({ at: prev.at + bucketMs, inRate: null, outRate: null });
+        }
+        rangeIn += sample.inbound;
+        rangeOut += sample.outbound;
+        chartData.push({
+          at: sample.at,
+          inRate: trafficRate(sample.inbound, sample.durationMs),
+          outRate: trafficRate(sample.outbound, sample.durationMs),
+          isolated: gapBefore && gapAfter,
+        });
+      });
+    }
+    return { chartData, rangeIn, rangeOut, timeDomain, timeTicks };
+  }, [currentTraffic]);
+  const trafficErrorNotice = trafficFailed && (
+    <div className="overview-traffic-error">
+      <span role="alert">
+        {chartData.length
+          ? translate("Could not refresh traffic. Showing the last loaded data.")
+          : translate("Unable to load traffic data.")}
+      </span>
+      <Button variant="subtle" onClick={() => setRetryCount((count) => count + 1)}>
+        {translate("Retry")}
+      </Button>
+    </div>
+  );
 
   const activeUsers = state.users.filter(
     (u) => u.enabled && !u.exhausted && !(u.expires && Date.parse(u.expires) < now),
@@ -328,22 +404,33 @@ export function Overview({
             <div className="chart-title-group">
               <h2>
                 {scope === "hosts"
-                  ? translate("All VPS Traffic (MiB{0})", unitSuffix)
-                  : translate("All User VPN Traffic (MiB{0})", unitSuffix)}
+                  ? translate("All VPS Traffic (Mib/s)")
+                  : translate("All User VPN Traffic (Mib/s)")}
               </h2>
               <div className="chart-legends">
                 <span className="io-legend">
                   <i className="dot-accent" />
-                  {translate("↑ Out")} <b className="mono">{fmt(rangeOut)}</b>
+                  {translate("Avg. out")}{" "}
+                  <b className="mono">
+                    {!chartData.length
+                      ? "—"
+                      : `${formatTrafficRate(trafficRate(rangeOut, rangeMs))} Mib/s`}
+                  </b>
                 </span>
                 <span className="io-legend">
                   <i className="dot-good" />
-                  {translate("↓ In")} <b className="mono">{fmt(rangeIn)}</b>
+                  {translate("Avg. in")}{" "}
+                  <b className="mono">
+                    {!chartData.length
+                      ? "—"
+                      : `${formatTrafficRate(trafficRate(rangeIn, rangeMs))} Mib/s`}
+                  </b>
                 </span>
               </div>
             </div>
             <div className="overview-panel-controls">
               <SegmentedControl
+                label={translate("Traffic scope")}
                 value={scope}
                 options={[
                   ["hosts", "VPS"],
@@ -352,6 +439,7 @@ export function Overview({
                 onChange={setScope}
               />
               <SegmentedControl
+                label={translate("Traffic time range")}
                 value={range}
                 options={[
                   ["1", translate("1h")],
@@ -364,25 +452,21 @@ export function Overview({
             </div>
           </div>
 
+          {chartData.length > 0 && trafficErrorNotice}
           {loading ? (
-            <div className="chart-placeholder muted">
+            <div className="chart-placeholder muted" role="status">
               {translate("Loading telemetry…")}
             </div>
-          ) : !samples.length ? (
+          ) : !currentTraffic || !chartData.length ? (
             <div className="chart-placeholder muted">
-              {translate("No observations in this range")}
+              {trafficErrorNotice || translate("No observations in this range")}
             </div>
           ) : (
             <div className="chart">
-              <ResponsiveContainer width="100%" height={232}>
+              <ResponsiveContainer width="100%" height="100%" debounce={100}>
                 <AreaChart
                   margin={{ top: 6, right: 24, left: -4, bottom: 0 }}
-                  data={samples.map((p) => ({
-                    ...p,
-                    time: when(p.at),
-                    inMiB: (p.inbound || 0) / 1024 ** 2,
-                    outMiB: (p.outbound || 0) / 1024 ** 2,
-                  }))}
+                  data={chartData}
                 >
                   <CartesianGrid
                     stroke="var(--border)"
@@ -390,15 +474,23 @@ export function Overview({
                     vertical={false}
                   />
                   <XAxis
-                    dataKey="time"
+                    dataKey="at"
+                    type="number"
+                    scale="time"
+                    domain={timeDomain}
+                    allowDataOverflow
+                    ticks={timeTicks}
+                    interval="preserveStartEnd"
+                    tickFormatter={when}
                     stroke="var(--border)"
                     tick={{ fontSize: 10, fill: "var(--muted)" }}
-                    minTickGap={64}
+                    minTickGap={12}
                   />
                   <YAxis
                     stroke="var(--border)"
                     tick={{ fontSize: 10, fill: "var(--muted)" }}
-                    width={42}
+                    width={64}
+                    tickFormatter={formatTrafficRate}
                   />
                   <Tooltip
                     contentStyle={{
@@ -409,23 +501,26 @@ export function Overview({
                       fontSize: "12px",
                     }}
                     labelStyle={{ color: "var(--muted)" }}
+                    labelFormatter={(label) => when(Number(label))}
                     formatter={(value: any, name: any) => [
                       typeof value === "number"
-                        ? `${formatNumber(value, 2)} MiB`
+                        ? `${formatTrafficRate(value)} Mib/s`
                         : value,
                       name,
                     ]}
                   />
                   <Area
-                    dataKey="outMiB"
-                    name={translate("Outbound MiB{0}", unitSuffix)}
+                    dataKey="outRate"
+                    dot={isolatedTrafficDot}
+                    name={translate("Outbound")}
                     stroke="var(--accent)"
                     fill="var(--accent-soft)"
                     isAnimationActive={false}
                   />
                   <Area
-                    dataKey="inMiB"
-                    name={translate("Inbound MiB{0}", unitSuffix)}
+                    dataKey="inRate"
+                    dot={isolatedTrafficDot}
+                    name={translate("Inbound")}
                     stroke="var(--good)"
                     fill="var(--good-soft)"
                     isAnimationActive={false}
@@ -617,6 +712,7 @@ export function Overview({
           <div className="overview-panel-head">
             <h2>{translate("Top Traffic (Current Period)")}</h2>
             <SegmentedControl
+              label={translate("Traffic ranking scope")}
               value={topTab}
               options={[
                 ["hosts", "VPS"],

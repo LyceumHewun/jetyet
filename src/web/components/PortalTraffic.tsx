@@ -8,12 +8,10 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { directionMeta, fmt, when } from "../client";
+import { directionMeta, fmt, formatTrafficRate, trafficRate, when } from "../client";
 import { formatDate, formatNumber, t as translate } from "../i18n";
 import type { PortalTraffic } from "../types";
 import { Badge, Chip } from "./primitives";
-
-type PortalTrafficSample = PortalTraffic["samples"][number];
 
 function formatHourHKT(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "—";
@@ -25,28 +23,10 @@ function formatHourHKT(value: number): string {
   });
 }
 
-function chartScale(samples: PortalTrafficSample[]): {
-  unit: "GiB" | "MiB" | "KiB";
-  divisor: number;
-} {
-  let peak = 0;
-  for (const sample of samples) {
-    if (sample.inbound > peak) peak = sample.inbound;
-    if (sample.outbound > peak) peak = sample.outbound;
-  }
-  if (peak >= 1024 ** 3) return { unit: "GiB", divisor: 1024 ** 3 };
-  if (peak >= 1024 ** 2) return { unit: "MiB", divisor: 1024 ** 2 };
-  return { unit: "KiB", divisor: 1024 };
-}
-
 type ChartPoint = {
   at: number;
-  hour: string;
-  fullTime: string;
-  inboundBytes: number;
-  outboundBytes: number;
-  inVal: number;
-  outVal: number;
+  inRate: number;
+  outRate: number;
 };
 
 type ChartTooltipProps = {
@@ -61,21 +41,21 @@ function PortalChartTooltip({ active, payload }: ChartTooltipProps) {
   return (
     <div className="portal-chart-tooltip">
       <div className="portal-chart-tooltip-time mono">
-        {point.fullTime} ({translate("HKT")})
+        {when(point.at)} ({translate("HKT")})
       </div>
       <div className="portal-chart-tooltip-row">
         <span className="io-legend">
           <i className="dot-accent" aria-hidden="true" />
           {translate("Outbound")}
         </span>
-        <strong className="mono">{fmt(point.outboundBytes)}</strong>
+        <strong className="mono">{formatTrafficRate(point.outRate)} Mib/s</strong>
       </div>
       <div className="portal-chart-tooltip-row">
         <span className="io-legend">
           <i className="dot-good" aria-hidden="true" />
           {translate("Inbound")}
         </span>
-        <strong className="mono">{fmt(point.inboundBytes)}</strong>
+        <strong className="mono">{formatTrafficRate(point.inRate)} Mib/s</strong>
       </div>
     </div>
   );
@@ -107,21 +87,12 @@ export function PortalTrafficSection({
   const outShare = totalIO > 0 ? Math.round((outbound / totalIO) * 100) : 0;
   const dirMeta = directionMeta(traffic.direction);
 
-  const samples = Array.isArray(traffic.samples) ? traffic.samples : [];
-  const scale = chartScale(samples);
-  const chartData: ChartPoint[] = samples.map((sample) => {
-    const inBytes = Math.max(0, sample.inbound || 0);
-    const outBytes = Math.max(0, sample.outbound || 0);
-    return {
-      at: sample.at,
-      hour: formatHourHKT(sample.at),
-      fullTime: when(sample.at),
-      inboundBytes: inBytes,
-      outboundBytes: outBytes,
-      inVal: inBytes / scale.divisor,
-      outVal: outBytes / scale.divisor,
-    };
-  });
+  const samples = traffic.samples;
+  const chartData: ChartPoint[] = samples.map((sample) => ({
+    at: sample.at,
+    inRate: trafficRate(sample.inbound, sample.durationMs),
+    outRate: trafficRate(sample.outbound, sample.durationMs),
+  }));
 
   return (
     <section
@@ -216,11 +187,7 @@ export function PortalTrafficSection({
             <div className="chart-title-group">
               <strong>
                 {samples.length > 0
-                  ? translate(
-                      "Last 24 hours ({0}{1})",
-                      scale.unit,
-                      translate("/hr"),
-                    )
+                  ? translate("Last 24 hours (Mib/s)")
                   : translate("Last 24 hours")}
               </strong>
               {samples.length > 0 && (
@@ -260,7 +227,8 @@ export function PortalTrafficSection({
                     vertical={false}
                   />
                   <XAxis
-                    dataKey="hour"
+                    dataKey="at"
+                    tickFormatter={formatHourHKT}
                     stroke="var(--border)"
                     tick={{ fontSize: "var(--text-2xs)", fill: "var(--muted)" }}
                     minTickGap={28}
@@ -269,12 +237,10 @@ export function PortalTrafficSection({
                   <YAxis
                     stroke="var(--border)"
                     tick={{ fontSize: "var(--text-2xs)", fill: "var(--muted)" }}
-                    width={40}
+                    width={64}
                     tickLine={false}
                     axisLine={false}
-                    tickFormatter={(v: number) =>
-                      formatNumber(v, v > 0 && v < 10 ? 1 : 0)
-                    }
+                    tickFormatter={formatTrafficRate}
                   />
                   <Tooltip
                     content={<PortalChartTooltip />}
@@ -282,7 +248,7 @@ export function PortalTrafficSection({
                   />
                   <Area
                     type="monotone"
-                    dataKey="outVal"
+                    dataKey="outRate"
                     name={translate("Outbound")}
                     stroke="var(--accent)"
                     strokeWidth={1.75}
@@ -291,7 +257,7 @@ export function PortalTrafficSection({
                   />
                   <Area
                     type="monotone"
-                    dataKey="inVal"
+                    dataKey="inRate"
                     name={translate("Inbound")}
                     stroke="var(--good)"
                     strokeWidth={1.75}
