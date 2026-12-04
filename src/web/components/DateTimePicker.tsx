@@ -1,26 +1,67 @@
 import { formatDate, t as translate } from "../i18n";
 import { Calendar, ChevronLeft, ChevronRight, X } from "lucide-react";
-import { DateTime } from "luxon";
 import { useEffect, useRef, useState } from "react";
 
 const displayZone = "Asia/Hong_Kong";
+const HK_OFFSET_MS = 8 * 3_600_000;
+const ISO_DATETIME =
+  /^\d{4}-\d{2}-\d{2}(?:[tT]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:[zZ]|[+-]\d{2}:?\d{2})?$/;
+const ISO_WITH_TZ = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
+
+type HkDateTime = {
+  ms: number;
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+};
+
+function fromMs(ms: number): HkDateTime {
+  const hk = new Date(ms + HK_OFFSET_MS);
+  return {
+    ms,
+    year: hk.getUTCFullYear(),
+    month: hk.getUTCMonth() + 1,
+    day: hk.getUTCDate(),
+    hour: hk.getUTCHours(),
+    minute: hk.getUTCMinutes(),
+  };
+}
+
+function fromHkParts(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+): HkDateTime {
+  return fromMs(
+    Date.UTC(year, month - 1, day, hour, minute, 0, 0) - HK_OFFSET_MS,
+  );
+}
+
 const weekdays = Array.from({ length: 7 }, (_, day) =>
   Date.UTC(2024, 0, 7 + day),
 );
 const pad = (n: number) => String(n).padStart(2, "0");
-const now = () => DateTime.now().setZone(displayZone);
+const now = () => fromMs(Date.now());
 
-function parseValue(value: string): DateTime | null {
-  const date = DateTime.fromISO(value, { zone: "UTC" }).setZone(displayZone);
-  return date.isValid ? date : null;
+function parseValue(value: string): HkDateTime | null {
+  const trimmed = value.trim();
+  if (!trimmed || !ISO_DATETIME.test(trimmed)) return null;
+  const normalized =
+    /[tT]/.test(trimmed) && !ISO_WITH_TZ.test(trimmed) ? trimmed + "Z" : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? fromMs(ms) : null;
 }
 
-function formatIsoMinute(date: DateTime): string {
-  return date.toUTC().toFormat("yyyy-MM-dd'T'HH:mm");
+function formatIsoMinute(date: HkDateTime): string {
+  return new Date(date.ms).toISOString().slice(0, 16);
 }
 
-function formatDisplay(date: DateTime): string {
-  return formatDate(date.toMillis(), {
+function formatDisplay(date: HkDateTime): string {
+  return formatDate(date.ms, {
     timeZone: displayZone,
     year: "numeric",
     month: "short",
@@ -79,7 +120,11 @@ export function DateTimePicker({
 
   const updateDate = (year: number, month: number, day: number) => {
     const base = parsed ?? now();
-    onChange(formatIsoMinute(base.set({ year, month: month + 1, day })));
+    onChange(
+      formatIsoMinute(
+        fromHkParts(year, month + 1, day, base.hour, base.minute),
+      ),
+    );
   };
 
   const updateTime = (hours: number, minutes: number) => {
@@ -92,7 +137,9 @@ export function DateTimePicker({
       0,
       Math.min(59, Number.isFinite(minutes) ? Math.trunc(minutes) : 0),
     );
-    onChange(formatIsoMinute(base.set({ hour, minute })));
+    onChange(
+      formatIsoMinute(fromHkParts(base.year, base.month, base.day, hour, minute)),
+    );
   };
 
   const shiftMonth = (delta: number) => {
