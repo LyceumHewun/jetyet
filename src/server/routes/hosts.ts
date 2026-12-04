@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { hostSchema } from "../../shared/schemas";
-import { exhausted, nextReset, usage } from "../accounting";
+import { exhausted, syncResetPolicy, usage } from "../accounting";
 import { strip } from "../db";
 import { scanKey } from "../ssh";
 import { enqueue, kickUser } from "../tasks";
 import type { Routes } from "./context";
 
-export function registerHostsRoutes({ app, s, entity, view, checked }: Routes) {
+export function registerHostsRoutes({ app, s, entity, view }: Routes) {
   app.post("/api/hosts", async (c) => {
     const input = hostSchema.parse(await c.req.json());
     if (!input.credential) throw Error("SSH credential is required");
@@ -45,12 +45,7 @@ export function registerHostsRoutes({ app, s, entity, view, checked }: Routes) {
           secret,
           old.id,
         );
-        if (
-          JSON.stringify(old.quota.reset) !== JSON.stringify(data.quota.reset)
-        )
-          s.db
-            .query("UPDATE usage SET next=? WHERE id=?")
-            .run(nextReset(data.quota.reset, Date.now()), old.id);
+        syncResetPolicy(s, old.id, old.quota.reset, data.quota.reset);
         if (old.enabled !== e.enabled) enqueue(s, e.id, "host-state");
         for (const n of s.list("node").filter((n) => n.hostId === e.id))
           if (exhausted(s, e) || !e.enabled)

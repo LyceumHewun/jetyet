@@ -13,6 +13,11 @@ export const resetSchema = z.discriminatedUnion("kind", [
     anchor: z.iso.datetime({ offset: true }),
   }),
 ]);
+const defaultQuota = {
+  limit: null,
+  direction: "both" as const,
+  reset: { kind: "monthly" as const, day: 1, hour: 0 },
+};
 export const quotaSchema = z.object({
   limit: z
     .number()
@@ -22,7 +27,7 @@ export const quotaSchema = z.object({
     .nullable()
     .default(null),
   direction: z.enum(["out", "in", "both"]).default("both"),
-  reset: resetSchema.default({ kind: "monthly", day: 1, hour: 0 }),
+  reset: resetSchema.default(defaultQuota.reset),
 });
 const reservedNodeNames = new Set([
   "DIRECT",
@@ -56,11 +61,7 @@ export const hostSchema = z.object({
   authType: z.enum(["password", "key"]).default("key"),
   credential: z.string().max(32768).default(""),
   passphrase: z.string().max(1000).default(""),
-  quota: quotaSchema.default({
-    limit: null,
-    direction: "both",
-    reset: { kind: "monthly", day: 1, hour: 0 },
-  }),
+  quota: quotaSchema.default(defaultQuota),
   initialIn: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   initialOut: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
   enabled: z.boolean().default(true),
@@ -158,12 +159,15 @@ function normalizeDeploymentOptions<
   };
 }
 
+const echPinRefine = [
+  (v: { ech: boolean; tlsSecurity: TlsSecurityMode }) =>
+    !v.ech || v.tlsSecurity === "pinned",
+  "ECH requires forced SNI and pinSHA256 TLS security",
+] as const;
+
 export const deploymentOptionsSchema = z
   .object(deploymentOptionsShape)
-  .refine(
-    (v) => !v.ech || v.tlsSecurity === "pinned",
-    "ECH requires forced SNI and pinSHA256 TLS security",
-  )
+  .refine(...echPinRefine)
   .transform(normalizeDeploymentOptions);
 export const deploymentVersionSchema = z.string().regex(/^v2\.\d+\.\d+$/);
 export const deploymentRequestSchema = z
@@ -171,10 +175,7 @@ export const deploymentRequestSchema = z
     ...deploymentOptionsShape,
     version: deploymentVersionSchema,
   })
-  .refine(
-    (v) => !v.ech || v.tlsSecurity === "pinned",
-    "ECH requires forced SNI and pinSHA256 TLS security",
-  )
+  .refine(...echPinRefine)
   .transform(normalizeDeploymentOptions);
 export type DeploymentOptions = z.infer<typeof deploymentOptionsSchema>;
 export type DeploymentOptionsInput = z.input<typeof deploymentOptionsSchema>;
@@ -198,11 +199,7 @@ export const userSchema = z
     note: z.string().max(2000).default(""),
     enabled: z.boolean().default(true),
     expires: z.iso.datetime({ offset: true }).nullable().default(null),
-    quota: quotaSchema.default({
-      limit: null,
-      direction: "both",
-      reset: { kind: "monthly", day: 1, hour: 0 },
-    }),
+    quota: quotaSchema.default(defaultQuota),
     nodeIds: z.array(z.uuid()).max(1000).default([]),
     templateIds: z.array(z.uuid()).min(1).max(100),
     defaultTemplates: z.record(templateFormatSchema, z.uuid()),

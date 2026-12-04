@@ -1,4 +1,4 @@
-import { Liquid } from "liquidjs";
+import { Liquid, type Template } from "liquidjs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,7 +93,16 @@ function redact(value: unknown, previewTls = false): unknown {
 }
 
 function redactPreview(text: string, literalNames: Map<string, string>) {
-  const config = YAML.parse(text, { maxAliasCount: 100 });
+  const config = YAML.parse(text, { uniqueKeys: true, maxAliasCount: 100 });
+  if (
+    !config ||
+    typeof config !== "object" ||
+    !Array.isArray(config.proxies) ||
+    !Array.isArray(config["proxy-groups"])
+  )
+    throw Error(
+      "A complete mihomo configuration requires proxies, proxy-groups, rules and dns",
+    );
   const names = new Map<string, string>();
   const groupNames = new Set(
     config["proxy-groups"].map((g: { name: string }) => g.name),
@@ -167,7 +176,9 @@ function redactPreview(text: string, literalNames: Map<string, string>) {
       }
     }
   }
-  return YAML.stringify(redact(config, true));
+  const redacted = redact(config, true);
+  validateMihomoObject(redacted);
+  return YAML.stringify(redacted);
 }
 type SingBoxConfig = Record<string, any> & { outbounds: Record<string, any>[] };
 
@@ -266,6 +277,20 @@ function redactSingBoxPreview(
   );
 }
 
+const templateCache = new Map<string, Template[]>();
+function renderLiquid(body: string, ctx: Record<string, unknown>): string {
+  let compiled = templateCache.get(body);
+  if (!compiled) {
+    compiled = engine.parse(body);
+    if (templateCache.size >= 256) {
+      const oldest = templateCache.keys().next().value;
+      if (oldest !== undefined) templateCache.delete(oldest);
+    }
+    templateCache.set(body, compiled);
+  }
+  return engine.renderSync(compiled, ctx);
+}
+
 for (const name of ["include", "render", "layout", "extends"])
   engine.registerTag(name, {
     parse() {
@@ -304,10 +329,8 @@ engine.registerFilter("indent", (v, n) => {
   const width = Number(n);
   if (!Number.isInteger(width) || width < 0 || width > 64)
     throw Error("Indent must be between 0 and 64 spaces");
-  return String(v)
-    .split("\n")
-    .map((l) => " ".repeat(width) + l)
-    .join("\n");
+  const pad = " ".repeat(width);
+  return pad + String(v).replaceAll("\n", "\n" + pad);
 });
 export const defaultSingBoxTemplate = `{
   "log": {"level": "warn"},
@@ -363,6 +386,7 @@ function proxies(
   if (names.size !== nodes.length)
     throw Error("Authorized nodes have duplicate display names");
   const literalNames = new Map<string, string>();
+  const vpnToken = mode === "live" ? s.secrets(u.id).vpnToken : "REDACTED";
   const rows = nodes.map((n, i) => {
     let name = n.name;
     const simulated = isPortalPreview(mode);
@@ -412,7 +436,7 @@ function proxies(
               hop_interval: (n.hopInterval ?? 30) + "s",
             }
           : { server_port: simulated ? 443 : n.port }),
-        password: mode === "live" ? s.secrets(u.id).vpnToken : "REDACTED",
+        password: vpnToken,
         tls,
         ...(n.congestion === "bbr" ? {} : { up_mbps: 1000, down_mbps: 1000 }),
       };
@@ -427,7 +451,7 @@ function proxies(
             "hop-interval": n.hopInterval,
           }
         : { port: simulated ? 443 : n.port }),
-      password: mode === "live" ? s.secrets(u.id).vpnToken : "REDACTED",
+      password: vpnToken,
       ...(pinned
         ? {
             sni: simulated ? server : n.sni,
@@ -462,7 +486,7 @@ export function render(
     throw Error("File and partial loading is not allowed");
   const { rows: p, literalNames } = proxies(s, u, mode, format);
   const rows = format === "sing-box" ? p.map(({ name, ...row }) => row) : p;
-  const text = engine.parseAndRenderSync(body, {
+  const text = renderLiquid(body, {
     proxies: rows,
     choices: p.length ? p.map((p) => p.name) : ["DIRECT"],
     user: { name: isPortalPreview(mode) ? "Subscriber" : u.name },
@@ -511,16 +535,11 @@ export function render(
       ? text
       : JSON.stringify(redact(config, isPortalPreview(mode)), null, 2);
   }
-  const output = isPortalPreview(mode)
-    ? redactPreview(text, literalNames)
-    : text;
-  validateStructure(output);
-  return output;
+  if (isPortalPreview(mode)) return redactPreview(text, literalNames);
+  validateStructure(text);
+  return text;
 }
-export function validateStructure(text: string) {
-  const doc = YAML.parseDocument(text, { uniqueKeys: true });
-  if (doc.errors.length) throw Error(doc.errors[0].message);
-  const c = doc.toJS({ maxAliasCount: 100 });
+function validateMihomoObject(c: any) {
   if (
     !c ||
     typeof c !== "object" ||
@@ -542,7 +561,7 @@ export function validateStructure(text: string) {
     "COMPATIBLE",
   ]);
   for (const item of [...c.proxies, ...c["proxy-groups"]]) {
-    if (!item?.name || names.has(item.name))
+    if (typeof item?.name !== "string" || !item.name || names.has(item.name))
       throw Error("Duplicate or missing proxy/group name");
     names.add(item.name);
   }
@@ -581,6 +600,11 @@ export function validateStructure(text: string) {
     }
   }
 }
+export function validateStructure(text: string) {
+  validateMihomoObject(
+    YAML.parse(text, { uniqueKeys: true, maxAliasCount: 100 }),
+  );
+}
 export async function validateCore(
   s: Store,
   text: string,
@@ -616,7 +640,7 @@ export function templateGroupNames(s: Store): Set<string> {
   const names = new Set<string>();
   for (const t of s.list("template").filter((t) => t.published && t.body)) {
     try {
-      const rendered = engine.parseAndRenderSync(t.body, {
+      const rendered = renderLiquid(t.body, {
         proxies: [],
         choices: ["DIRECT"],
         user: { name: "check" },

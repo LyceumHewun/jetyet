@@ -3,13 +3,7 @@ import { exhausted, resetUsage, usage } from "../accounting";
 import { kickUser } from "../tasks";
 import type { Routes } from "./context";
 
-export function registerAccountingRoutes({
-  app,
-  s,
-  entity,
-  view,
-  checked,
-}: Routes) {
+export function registerAccountingRoutes({ app, s, entity }: Routes) {
   app.post("/api/usage/:id/reset", (c) => {
     const e = entity(c.req.param("id"));
     if (!["host", "user"].includes(e.kind))

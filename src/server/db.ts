@@ -9,7 +9,7 @@ export const DATABASE_BUSY_TIMEOUT_MS = 10_000;
 export function storage(config: Config) {
   mkdirSync(dirname(config.database), { recursive: true });
   const db = new Database(config.database, { create: true, strict: true });
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${DATABASE_BUSY_TIMEOUT_MS};
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${DATABASE_BUSY_TIMEOUT_MS};
     CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '{}', deleted INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS entities_kind ON entities(kind,deleted);
     CREATE UNIQUE INDEX IF NOT EXISTS one_node_per_host ON entities(json_extract(data,'$.hostId')) WHERE kind='node' AND deleted=0;
@@ -65,20 +65,16 @@ export function storage(config: Config) {
     }
   }).immediate();
 
+  const delTokenIndexStmt = db.query("DELETE FROM token_index WHERE entity=?");
+  const insTokenIndexStmt = db.query(
+    "INSERT OR REPLACE INTO token_index VALUES(?,?,?)",
+  );
   function syncTokenIndex(id: string, secret: Record<string, string>) {
-    db.query("DELETE FROM token_index WHERE entity=?").run(id);
+    delTokenIndexStmt.run(id);
     if (secret.vpnToken)
-      db.query("INSERT OR REPLACE INTO token_index VALUES(?,?,?)").run(
-        digest(secret.vpnToken),
-        id,
-        "vpn",
-      );
+      insTokenIndexStmt.run(digest(secret.vpnToken), id, "vpn");
     if (secret.subscriptionToken)
-      db.query("INSERT OR REPLACE INTO token_index VALUES(?,?,?)").run(
-        digest(secret.subscriptionToken),
-        id,
-        "sub",
-      );
+      insTokenIndexStmt.run(digest(secret.subscriptionToken), id, "sub");
   }
   for (const row of db
     .query<{ id: string; secret: string }, []>(
@@ -106,56 +102,81 @@ export function storage(config: Config) {
         }
       : null;
   }
-  const get = (id: string) =>
-    decode(
-      db.query<Row, [string]>("SELECT * FROM entities WHERE id=?").get(id),
-    );
+  const getStmt = db.query<Row, [string]>("SELECT * FROM entities WHERE id=?");
+  const listStmt = db.query<Row, [string, number]>(
+    "SELECT * FROM entities WHERE kind=? AND deleted=? ORDER BY created",
+  );
+  const userByUsernameStmt = db.query<Row, [string]>(
+    "SELECT * FROM entities WHERE kind='user' AND deleted=0 AND json_extract(data,'$.username')=?",
+  );
+  const updateDataStmt = db.query<Row, [string, string]>(
+    "UPDATE entities SET data=? WHERE id=? RETURNING *",
+  );
+  const upsertStmt = db.query<Row, [string, string, string, string, number]>(
+    "INSERT INTO entities(id,kind,data,secret,created) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,secret=excluded.secret RETURNING *",
+  );
+  const secretsStmt = db.query<{ secret: string }, [string]>(
+    "SELECT secret FROM entities WHERE id=?",
+  );
+  const eventStmt = db.query("INSERT INTO events VALUES(?,?,?,?,?)");
+  const findAlertStmt = db.query<{ id: string }, [string, string]>(
+    "SELECT id FROM alerts WHERE entity=? AND code=? AND closed IS NULL",
+  );
+  const updateAlertStmt = db.query(
+    "UPDATE alerts SET last=?,message=? WHERE id=?",
+  );
+  const insertAlertStmt = db.query(
+    "INSERT INTO alerts(id,entity,code,message,first,last) VALUES(?,?,?,?,?,?)",
+  );
+  const resolveAlertStmt = db.query(
+    "UPDATE alerts SET closed=? WHERE entity=? AND code=? AND closed IS NULL",
+  );
+  const secretCache = new Map<string, Record<string, string>>();
+
+  const get = (id: string) => decode(getStmt.get(id));
   const list = (kind: string, deleted = false) =>
-    db
-      .query<Row, [string, number]>(
-        "SELECT * FROM entities WHERE kind=? AND deleted=? ORDER BY created",
-      )
-      .all(kind, Number(deleted))
-      .map((r) => decode(r)!);
+    listStmt.all(kind, Number(deleted)).map((r) => decode(r)!);
   const userByUsername = (username: string) =>
-    decode(
-      db
-        .query<Row, [string]>(
-          "SELECT * FROM entities WHERE kind='user' AND deleted=0 AND json_extract(data,'$.username')=?",
-        )
-        .get(username),
-    );
+    decode(userByUsernameStmt.get(username));
   function put(
     kind: string,
     data: Record<string, any>,
     secret?: Record<string, string>,
     id: string = crypto.randomUUID(),
   ) {
-    const existing = get(id);
-    db.query(
-      `INSERT INTO entities(id,kind,data,secret,created) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,secret=CASE WHEN ? THEN excluded.secret ELSE entities.secret END`,
-    ).run(
-      id,
-      kind,
-      JSON.stringify(data),
-      crypt.seal(JSON.stringify(secret || {})),
-      existing?.created || Date.now(),
-      Number(secret !== undefined),
-    );
-    if (secret !== undefined && kind === "user") syncTokenIndex(id, secret);
-    return get(id)!;
+    const json = JSON.stringify(data);
+    let row: Row | null = null;
+    if (secret === undefined) {
+      row = updateDataStmt.get(json, id);
+    }
+    if (!row) {
+      row = upsertStmt.get(
+        id,
+        kind,
+        json,
+        crypt.seal(JSON.stringify(secret || {})),
+        Date.now(),
+      );
+      if (secret !== undefined && kind === "user") syncTokenIndex(id, secret);
+    }
+    return decode(row)!;
   }
   const secrets = (id: string): Record<string, string> => {
-    const r = db
-      .query<{ secret: string }, [string]>(
-        "SELECT secret FROM entities WHERE id=?",
-      )
-      .get(id);
+    const r = secretsStmt.get(id);
     if (!r) throw Error("Entity not found");
-    return JSON.parse(crypt.open(r.secret));
+    let parsed = secretCache.get(r.secret);
+    if (!parsed) {
+      parsed = JSON.parse(crypt.open(r.secret)) as Record<string, string>;
+      if (secretCache.size >= 512) {
+        const firstKey = secretCache.keys().next().value;
+        if (firstKey !== undefined) secretCache.delete(firstKey);
+      }
+      secretCache.set(r.secret, parsed);
+    }
+    return { ...parsed };
   };
   function event(entity: string | null, type: string, data: unknown) {
-    db.query("INSERT INTO events VALUES(?,?,?,?,?)").run(
+    eventStmt.run(
       crypto.randomUUID(),
       entity,
       type,
@@ -164,26 +185,13 @@ export function storage(config: Config) {
     );
   }
   function alert(entity: string, code: string, message: string) {
-    const r = db
-      .query<{ id: string }, [string, string]>(
-        "SELECT id FROM alerts WHERE entity=? AND code=? AND closed IS NULL",
-      )
-      .get(entity, code);
-    if (r)
-      db.query("UPDATE alerts SET last=?,message=? WHERE id=?").run(
-        Date.now(),
-        message,
-        r.id,
-      );
-    else
-      db.query(
-        "INSERT INTO alerts(id,entity,code,message,first,last) VALUES(?,?,?,?,?,?)",
-      ).run(crypto.randomUUID(), entity, code, message, Date.now(), Date.now());
+    const now = Date.now();
+    const r = findAlertStmt.get(entity, code);
+    if (r) updateAlertStmt.run(now, message, r.id);
+    else insertAlertStmt.run(crypto.randomUUID(), entity, code, message, now, now);
   }
   function resolveAlert(entity: string, code: string) {
-    db.query(
-      "UPDATE alerts SET closed=? WHERE entity=? AND code=? AND closed IS NULL",
-    ).run(Date.now(), entity, code);
+    resolveAlertStmt.run(Date.now(), entity, code);
   }
   return {
     db,

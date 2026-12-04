@@ -26,6 +26,21 @@ export function enqueue(
   s.event(host, "operation.queued", { task: id, kind });
   return id;
 }
+export function queueKick(
+  s: Store,
+  hostId: string,
+  nodeId: string,
+  userIds: string[],
+) {
+  if (!userIds.length) return;
+  const payload = JSON.stringify({ nodeId, userIds });
+  const pending = s.db
+    .query(
+      "SELECT id FROM tasks WHERE host=? AND kind='kick' AND state IN ('queued','running') AND payload=?",
+    )
+    .get(hostId, payload);
+  if (!pending) enqueue(s, hostId, "kick", { nodeId, userIds });
+}
 export function kickUser(s: Store, userId: string, onlyNodes?: string[]) {
   for (const n of s
     .list("node")
@@ -34,19 +49,8 @@ export function kickUser(s: Store, userId: string, onlyNodes?: string[]) {
         n.status === "ready" &&
         !n.deleting &&
         (!onlyNodes || onlyNodes.includes(n.id)),
-    )) {
-    const pending = s.db
-      .query(
-        "SELECT id FROM tasks WHERE host=? AND kind=? AND payload=? AND state IN ('queued','running')",
-      )
-      .get(
-        n.hostId,
-        "kick",
-        JSON.stringify({ nodeId: n.id, userIds: [userId] }),
-      );
-    if (!pending)
-      enqueue(s, n.hostId, "kick", { nodeId: n.id, userIds: [userId] });
-  }
+    ))
+    queueKick(s, n.hostId, n.id, [userId]);
 }
 export function claim(s: Store, monitor: boolean, owner: string): Task | null {
   return s.db

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { userSchema } from "../../shared/schemas";
-import { nextReset, usage, userAllowed } from "../accounting";
+import { syncResetPolicy, usage, userAllowed } from "../accounting";
 import { token } from "../crypto";
 import { strip } from "../db";
 import { HttpError } from "../errors";
@@ -9,7 +9,7 @@ import { kickUser } from "../tasks";
 import { formatLinks, subscriptionLink } from "../subscriptions";
 import type { Routes } from "./context";
 
-export function registerUsersRoutes({ app, s, entity, view, checked }: Routes) {
+export function registerUsersRoutes({ app, s, entity, view }: Routes) {
   function validateReferences(
     input: z.infer<typeof userSchema>,
     currentId?: string,
@@ -62,12 +62,7 @@ export function registerUsersRoutes({ app, s, entity, view, checked }: Routes) {
         const e = s.put("user", data, undefined, id);
         if (!e.enabled || old.username !== e.username)
           revokePortalAccess(s, id);
-        if (
-          JSON.stringify(old.quota.reset) !== JSON.stringify(data.quota.reset)
-        )
-          s.db
-            .query("UPDATE usage SET next=? WHERE id=?")
-            .run(nextReset(data.quota.reset, Date.now()), old.id);
+        syncResetPolicy(s, old.id, old.quota.reset, data.quota.reset);
         const removed = old.nodeIds.filter(
           (id: string) => !data.nodeIds.includes(id),
         );

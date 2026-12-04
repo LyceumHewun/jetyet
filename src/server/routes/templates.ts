@@ -5,13 +5,7 @@ import { strip } from "../db";
 import { render } from "../templates";
 import type { Routes } from "./context";
 
-export function registerTemplatesRoutes({
-  app,
-  s,
-  entity,
-  view,
-  checked,
-}: Routes) {
+export function registerTemplatesRoutes({ app, s, entity, checked }: Routes) {
   app.post("/api/templates", async (c) => {
     const v = z
       .object({

@@ -31,16 +31,26 @@ export function formatLinks(base: string) {
   };
 }
 
-export function subscriptionNodes(s: Store, user: Entity) {
-  return s.list("node").filter((node) => {
+export function subscriptionNodes(
+  s: Store,
+  user: Entity,
+  preloaded?: { nodes: Entity[]; hosts: Map<string, Entity> },
+) {
+  const allowed = new Set<string>(user.nodeIds);
+  if (!allowed.size) return [];
+  const hosts =
+    preloaded?.hosts ??
+    new Map(s.list("host").map((host) => [host.id, host]));
+  const nodes = preloaded?.nodes ?? s.list("node");
+  return nodes.filter((node) => {
     if (
-      !user.nodeIds.includes(node.id) ||
+      !allowed.has(node.id) ||
       !node.enabled ||
       node.deleting ||
       (node.status === "draft" && process.env.NODE_ENV !== "development")
     )
       return false;
-    const host = s.get(node.hostId);
+    const host = hosts.get(node.hostId);
     return host && !host.deleted && host.enabled && !host.deleting;
   });
 }

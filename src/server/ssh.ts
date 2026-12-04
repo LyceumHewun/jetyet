@@ -178,14 +178,16 @@ export async function statsApi(
   node: Entity,
   path: string,
   body?: unknown,
+  client?: Client,
 ) {
   const host = s.get(node.hostId)!;
-  return withHost(s, host, async (c) => {
+  const call = async (c: Client) => {
     const text = await execute(
       c,
       `set -euo pipefail\ncurl --fail --silent --show-error --max-time 15 -H ${quote("Authorization: " + s.secrets(node.id).statsSecret)} ${body === undefined ? "" : `-H 'Content-Type: application/json' -X POST --data ${quote(JSON.stringify(body))}`} ${quote("http://127.0.0.1:9999" + path)}\n`,
       host.username !== "root",
     );
     return text.trim() ? JSON.parse(text) : null;
-  });
+  };
+  return client ? call(client) : withHost(s, host, call);
 }

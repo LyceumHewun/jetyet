@@ -1,29 +1,37 @@
-import { DateTime } from "luxon";
 import type { Quota, Reset } from "../shared/schemas";
 import type { Entity, Store } from "./db";
 
+const HK_OFFSET_MS = 8 * 3_600_000;
+const DAY_MS = 86_400_000;
+
+function hkMonthlyBoundary(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour: number,
+): number {
+  const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+  return (
+    Date.UTC(year, monthIndex, Math.min(day, daysInMonth), hour, 0, 0, 0) -
+    HK_OFFSET_MS
+  );
+}
+
 export function nextReset(policy: Reset, after: number): number {
-  const time = DateTime.fromMillis(after, { zone: "Asia/Hong_Kong" });
   if (policy.kind === "interval") {
-    const anchor = DateTime.fromISO(policy.anchor, {
-      setZone: true,
-    }).toMillis();
+    const anchor = Date.parse(policy.anchor);
+    const period = policy.days * DAY_MS;
     return (
       anchor +
-      Math.max(0, Math.floor((after - anchor) / (policy.days * 86400000)) + 1) *
-        policy.days *
-        86400000
+      Math.max(0, Math.floor((after - anchor) / period) + 1) * period
     );
   }
-  let month = time.startOf("month");
-  for (let i = 0; i < 2; i++, month = month.plus({ months: 1 })) {
-    const candidate = month.set({
-      day: Math.min(policy.day, month.daysInMonth!),
-      hour: policy.hour,
-    });
-    if (candidate.toMillis() > after) return candidate.toMillis();
-  }
-  throw Error("Invalid monthly reset");
+  const hk = new Date(after + HK_OFFSET_MS);
+  const year = hk.getUTCFullYear();
+  const month = hk.getUTCMonth();
+  const c0 = hkMonthlyBoundary(year, month, policy.day, policy.hour);
+  if (c0 > after) return c0;
+  return hkMonthlyBoundary(year, month + 1, policy.day, policy.hour);
 }
 export type Usage = {
   id: string;
@@ -80,37 +88,88 @@ export function resetUsage(s: Store, e: Entity, manual: boolean) {
     .run(start, manual ? u.next : nextReset(e.quota.reset, now), e.id);
 }
 function previousBoundary(p: Reset, now: number, first: number) {
-  if (p.kind === "interval")
-    return (
-      first +
-      Math.floor((now - first) / (p.days * 86400000)) * p.days * 86400000
-    );
-  const t = DateTime.fromMillis(now, { zone: "Asia/Hong_Kong" });
-  const m = t.startOf("month");
-  const d = m.set({ day: Math.min(p.day, m.daysInMonth!), hour: p.hour });
-  if (+d <= now) return +d;
-  const prev = m.minus({ months: 1 });
-  return +prev.set({ day: Math.min(p.day, prev.daysInMonth!), hour: p.hour });
+  if (p.kind === "interval") {
+    const period = p.days * DAY_MS;
+    const anchor = Date.parse(p.anchor);
+    const base = now >= anchor ? anchor : first;
+    return base + Math.floor((now - base) / period) * period;
+  }
+  const hk = new Date(now + HK_OFFSET_MS);
+  const year = hk.getUTCFullYear();
+  const month = hk.getUTCMonth();
+  const c0 = hkMonthlyBoundary(year, month, p.day, p.hour);
+  return c0 <= now ? c0 : hkMonthlyBoundary(year, month - 1, p.day, p.hour);
 }
 export function refreshPeriods(s: Store) {
-  const pending = (now: number) =>
-    s.db
-      .query<{ id: string }, [number]>(
-        `SELECT e.id FROM entities e LEFT JOIN usage u ON u.id=e.id
-        WHERE e.deleted=0 AND e.kind IN ('host','user')
-          AND (u.id IS NULL OR u.next<=?)`,
-      )
-      .all(now);
+  const checkNow = Date.now();
+  const hasPending = s.db
+    .query<{ id: string }, [number]>(
+      `SELECT e.id FROM entities e LEFT JOIN usage u ON u.id=e.id
+      WHERE e.deleted=0 AND e.kind IN ('host','user')
+        AND (u.id IS NULL OR u.next<=?) LIMIT 1`,
+    )
+    .get(checkNow);
   // Current periods can be served while another process holds the write lock.
-  if (!pending(Date.now()).length) return;
+  if (!hasPending) return;
   s.db
     .transaction(() => {
-      for (const { id } of pending(Date.now())) {
+      const now = Date.now();
+      const rows = s.db
+        .query<{ id: string }, [number]>(
+          `SELECT e.id FROM entities e LEFT JOIN usage u ON u.id=e.id
+          WHERE e.deleted=0 AND e.kind IN ('host','user')
+            AND (u.id IS NULL OR u.next<=?)`,
+        )
+        .all(now);
+      for (const { id } of rows) {
         const e = s.get(id)!;
         if (usage(s, e).next <= Date.now()) resetUsage(s, e, false);
       }
     })
     .immediate();
+}
+export function syncResetPolicy(
+  s: Store,
+  id: string,
+  oldReset: Reset,
+  newReset: Reset,
+) {
+  if (JSON.stringify(oldReset) !== JSON.stringify(newReset))
+    s.db
+      .query("UPDATE usage SET next=? WHERE id=?")
+      .run(nextReset(newReset, Date.now()), id);
+}
+export function isStaleTime(
+  last: number | undefined,
+  created: number,
+  now: number,
+) {
+  return now - (last || created) > 180000;
+}
+export function isUserStale(
+  u: Entity,
+  nodes: Entity[],
+  hostsById: Map<string, Entity>,
+  now: number,
+) {
+  return (
+    !u.deleted &&
+    !u.deleting &&
+    u.enabled &&
+    nodes.some((n) => {
+      if (
+        !u.nodeIds.includes(n.id) ||
+        !n.enabled ||
+        n.status !== "ready" ||
+        n.deleting ||
+        n.service === false ||
+        !isStaleTime(n.trafficSeen, n.created, now)
+      )
+        return false;
+      const h = hostsById.get(n.hostId);
+      return !!h && !h.deleted && !h.deleting && h.enabled && !!h.fingerprint;
+    })
+  );
 }
 export function userAllowed(s: Store, user: Entity) {
   return (
@@ -233,6 +292,21 @@ export function addObservation(
     .run(din, dout, e.id);
   return { inbound: din, outbound: dout };
 }
+const SAMPLE_MERGE_SQL = `
+  inbound=samples.inbound+excluded.inbound,
+  outbound=samples.outbound+excluded.outbound,
+  traffic_available=MAX(samples.traffic_available,excluded.traffic_available),
+  cpu=CASE WHEN samples.cpu IS NULL THEN excluded.cpu WHEN excluded.cpu IS NULL THEN samples.cpu ELSE (samples.cpu*samples.metric_count+excluded.cpu*excluded.metric_count)/NULLIF(samples.metric_count+excluded.metric_count,0) END,
+  memory=CASE WHEN samples.memory IS NULL THEN excluded.memory WHEN excluded.memory IS NULL THEN samples.memory ELSE (samples.memory*samples.metric_count+excluded.memory*excluded.metric_count)/NULLIF(samples.metric_count+excluded.metric_count,0) END,
+  disk=CASE WHEN samples.disk IS NULL THEN excluded.disk WHEN excluded.disk IS NULL THEN samples.disk ELSE (samples.disk*samples.metric_count+excluded.disk*excluded.metric_count)/NULLIF(samples.metric_count+excluded.metric_count,0) END,
+  reachable=CAST(samples.successes+excluded.successes AS REAL)/NULLIF(samples.observations+excluded.observations,0),
+  observations=samples.observations+excluded.observations,
+  successes=samples.successes+excluded.successes,
+  metric_count=samples.metric_count+excluded.metric_count,
+  cpu_max=CASE WHEN samples.cpu_max IS NULL THEN excluded.cpu_max WHEN excluded.cpu_max IS NULL THEN samples.cpu_max ELSE MAX(samples.cpu_max,excluded.cpu_max) END,
+  memory_max=CASE WHEN samples.memory_max IS NULL THEN excluded.memory_max WHEN excluded.memory_max IS NULL THEN samples.memory_max ELSE MAX(samples.memory_max,excluded.memory_max) END,
+  disk_max=CASE WHEN samples.disk_max IS NULL THEN excluded.disk_max WHEN excluded.disk_max IS NULL THEN samples.disk_max ELSE MAX(samples.disk_max,excluded.disk_max) END`;
+
 export function sample(
   s: Store,
   entity: string,
@@ -242,9 +316,13 @@ export function sample(
   metrics: Record<string, number | null> = {},
   trafficAvailable = true,
 ) {
+  const hasMetric =
+    (metrics.cpu !== undefined && metrics.cpu !== null) ||
+    (metrics.memory !== undefined && metrics.memory !== null) ||
+    (metrics.disk !== undefined && metrics.disk !== null);
   s.db
     .query(
-      `INSERT INTO samples(entity,at,inbound,outbound,cpu,memory,disk,reachable,cpu_max,memory_max,disk_max,observations,successes,metric_count,traffic_available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity,at,resolution) DO UPDATE SET inbound=samples.inbound+excluded.inbound,outbound=samples.outbound+excluded.outbound,traffic_available=MAX(samples.traffic_available,excluded.traffic_available),cpu=CASE WHEN samples.metric_count+excluded.metric_count>0 THEN (COALESCE(samples.cpu,0)*samples.metric_count+COALESCE(excluded.cpu,0)*excluded.metric_count)/(samples.metric_count+excluded.metric_count) ELSE NULL END,memory=CASE WHEN samples.metric_count+excluded.metric_count>0 THEN (COALESCE(samples.memory,0)*samples.metric_count+COALESCE(excluded.memory,0)*excluded.metric_count)/(samples.metric_count+excluded.metric_count) ELSE NULL END,disk=CASE WHEN samples.metric_count+excluded.metric_count>0 THEN (COALESCE(samples.disk,0)*samples.metric_count+COALESCE(excluded.disk,0)*excluded.metric_count)/(samples.metric_count+excluded.metric_count) ELSE NULL END,reachable=CAST(samples.successes+excluded.successes AS REAL)/NULLIF(samples.observations+excluded.observations,0),observations=samples.observations+excluded.observations,successes=samples.successes+excluded.successes,metric_count=samples.metric_count+excluded.metric_count,cpu_max=CASE WHEN samples.cpu_max IS NULL AND excluded.cpu_max IS NULL THEN NULL ELSE MAX(COALESCE(samples.cpu_max,0),COALESCE(excluded.cpu_max,0)) END,memory_max=CASE WHEN samples.memory_max IS NULL AND excluded.memory_max IS NULL THEN NULL ELSE MAX(COALESCE(samples.memory_max,0),COALESCE(excluded.memory_max,0)) END,disk_max=CASE WHEN samples.disk_max IS NULL AND excluded.disk_max IS NULL THEN NULL ELSE MAX(COALESCE(samples.disk_max,0),COALESCE(excluded.disk_max,0)) END`,
+      `INSERT INTO samples(entity,at,inbound,outbound,cpu,memory,disk,reachable,cpu_max,memory_max,disk_max,observations,successes,metric_count,traffic_available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity,at,resolution) DO UPDATE SET ${SAMPLE_MERGE_SQL}`,
     )
     .run(
       entity,
@@ -260,7 +338,7 @@ export function sample(
       metrics.disk ?? null,
       metrics.reachable === undefined || metrics.reachable === null ? 0 : 1,
       metrics.reachable === 1 ? 1 : 0,
-      metrics.cpu === undefined || metrics.cpu === null ? 0 : 1,
+      hasMetric ? 1 : 0,
       Number(trafficAvailable),
     );
 }
@@ -276,8 +354,14 @@ export function retention(s: Store) {
         s.db
           .query(
             `INSERT INTO samples(entity,at,inbound,outbound,resolution,cpu,memory,disk,reachable,cpu_max,memory_max,disk_max,observations,successes,metric_count,traffic_available)
-        SELECT entity,CAST(at/? AS INTEGER)*?,SUM(inbound),SUM(outbound),?,SUM(cpu*metric_count)/NULLIF(SUM(metric_count),0),SUM(memory*metric_count)/NULLIF(SUM(metric_count),0),SUM(disk*metric_count)/NULLIF(SUM(metric_count),0),CAST(SUM(successes) AS REAL)/NULLIF(SUM(observations),0),MAX(cpu_max),MAX(memory_max),MAX(disk_max),SUM(observations),SUM(successes),SUM(metric_count),MAX(traffic_available) FROM samples WHERE resolution=? AND at<? GROUP BY entity,CAST(at/? AS INTEGER)
-        ON CONFLICT(entity,at,resolution) DO NOTHING`,
+        SELECT entity,CAST(at/? AS INTEGER)*?,SUM(inbound),SUM(outbound),?,
+          SUM(cpu*metric_count)/NULLIF(SUM(CASE WHEN cpu IS NOT NULL THEN metric_count ELSE 0 END),0),
+          SUM(memory*metric_count)/NULLIF(SUM(CASE WHEN memory IS NOT NULL THEN metric_count ELSE 0 END),0),
+          SUM(disk*metric_count)/NULLIF(SUM(CASE WHEN disk IS NOT NULL THEN metric_count ELSE 0 END),0),
+          CAST(SUM(successes) AS REAL)/NULLIF(SUM(observations),0),
+          MAX(cpu_max),MAX(memory_max),MAX(disk_max),SUM(observations),SUM(successes),SUM(metric_count),MAX(traffic_available)
+        FROM samples WHERE resolution=? AND at<? GROUP BY entity,CAST(at/? AS INTEGER)
+        ON CONFLICT(entity,at,resolution) DO UPDATE SET ${SAMPLE_MERGE_SQL}`,
           )
           .run(bucket, bucket, to, from, cutoff, bucket);
         s.db
@@ -313,6 +397,7 @@ export function nodeDelta(
       [string]
     >("SELECT * FROM counters WHERE source=?")
     .get(source);
+  if (prev && at < prev.at) return { inbound: 0, outbound: 0 };
   const valid =
     prev &&
     prev.epoch === epoch &&

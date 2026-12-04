@@ -2,13 +2,16 @@ import { readFileSync, statfsSync } from "node:fs";
 import os from "node:os";
 import {
   addObservation,
-  exhausted,
+  counted,
+  isStaleTime,
+  isUserStale,
   nodeAllowed,
   nodeDelta,
   refreshPeriods,
   retention,
   sample,
-  userAllowed,
+  usage,
+  type Usage,
 } from "../server/accounting";
 import { loadWorkerConfig } from "../server/config";
 import { digest } from "../server/crypto";
@@ -19,7 +22,13 @@ import {
   serverConfig,
 } from "../server/deployment";
 import { execute, statsApi, withHost } from "../server/ssh";
-import { beat, claim, enqueue, finish, type Task } from "../server/tasks";
+import {
+  beat,
+  claim,
+  finish,
+  queueKick,
+  type Task,
+} from "../server/tasks";
 import { probeNode } from "./probe";
 
 const hostScript = `set -euo pipefail
@@ -76,41 +85,6 @@ print(json.dumps(out))
 PY
 `;
 
-const isStaleTime = (last: number | undefined, created: number, now: number) =>
-  now - (last || created) > 180000;
-
-function isUserStale(
-  u: Entity,
-  nodes: Entity[],
-  hostsById: Map<string, Entity>,
-  now: number,
-) {
-  return (
-    !u.deleted &&
-    !u.deleting &&
-    u.enabled &&
-    nodes.some((n) => {
-      if (
-        !u.nodeIds.includes(n.id) ||
-        !n.enabled ||
-        n.status !== "ready" ||
-        n.deleting ||
-        n.service === false
-      )
-        return false;
-      const h = hostsById.get(n.hostId);
-      return (
-        !!h &&
-        !h.deleted &&
-        !h.deleting &&
-        h.enabled &&
-        !!h.fingerprint &&
-        isStaleTime(n.trafficSeen, n.created, now)
-      );
-    })
-  );
-}
-
 export async function collectHost(
   s: Store,
   h: Entity,
@@ -127,211 +101,224 @@ export async function collectHost(
         "SELECT id FROM tasks WHERE host=? AND kind!='kick' AND state='running' LIMIT 1",
       )
       .get(h.id);
-    const data = runner
-      ? JSON.parse(await runner(hostScript))
-      : await withHost(s, h, (c) =>
-          execute(c, hostScript, h.username !== "root", 30000).then(JSON.parse),
-        );
-    const totalDelta = data.cpuTotal - (h.cpuTotal ?? data.cpuTotal),
-      idleDelta = data.cpuIdle - (h.cpuIdle ?? data.cpuIdle);
-    const cpu =
-      totalDelta > 0
-        ? Math.max(0, Math.min(100, 100 * (1 - idleDelta / totalDelta)))
-        : 0;
-    const hostEpoch = data.ifaceEpoch
-      ? `${data.boot}:${data.ifaceEpoch}`
-      : data.boot;
-    s.db
-      .transaction(() => {
-        const delta = addObservation(
-          s,
-          h,
-          `host:${h.id}`,
-          hostEpoch,
-          data.inbound,
-          data.outbound,
-          at,
-        );
-        sample(s, h.id, at, delta.inbound, delta.outbound, {
-          cpu,
-          memory: data.memory,
-          disk: data.disk,
-          reachable: 1,
-        });
-        const current = s.get(h.id)!;
-        s.put(
-          "host",
-          {
-            ...strip(current),
-            lastSeen: at,
-            reachable: true,
-            uptime: data.uptime,
+    const runCollection = async (
+      sshClient?: Parameters<Parameters<typeof withHost>[2]>[0],
+    ) => {
+      const data = runner
+        ? JSON.parse(await runner(hostScript))
+        : JSON.parse(await execute(sshClient!, hostScript, h.username !== "root", 30000));
+      const totalDelta = data.cpuTotal - (h.cpuTotal ?? data.cpuTotal),
+        idleDelta = data.cpuIdle - (h.cpuIdle ?? data.cpuIdle);
+      const cpu =
+        totalDelta > 0
+          ? Math.max(0, Math.min(100, 100 * (1 - idleDelta / totalDelta)))
+          : 0;
+      const hostEpoch = data.ifaceEpoch
+        ? `${data.boot}:${data.ifaceEpoch}`
+        : data.boot;
+      s.db
+        .transaction(() => {
+          const delta = addObservation(
+            s,
+            h,
+            `host:${h.id}`,
+            hostEpoch,
+            data.inbound,
+            data.outbound,
+            at,
+          );
+          sample(s, h.id, at, delta.inbound, delta.outbound, {
             cpu,
             memory: data.memory,
             disk: data.disk,
-            cpuTotal: data.cpuTotal,
-            cpuIdle: data.cpuIdle,
-          },
-          undefined,
-          h.id,
-        );
-      })
-      .immediate();
-    s.resolveAlert(h.id, "unreachable");
-    s.resolveAlert(h.id, "stale");
-    if (n && data.operationLockBusy !== true) {
-      const current = s.get(n.id);
-      const latestHost = s.get(h.id);
-      const activeOpAfter = !!s.db
-        .query<{ id: string }, [string]>(
-          "SELECT id FROM tasks WHERE host=? AND kind!='kick' AND state='running' LIMIT 1",
-        )
-        .get(h.id);
-      const revisionChanged =
-        !current ||
-        current.deleted ||
-        current.deleting ||
-        !latestHost ||
-        latestHost.deleted ||
-        nodeVerifiedRevision(s, current, latestHost) !== initialRevision;
-      if (current && !current.deleted && !current.deleting) {
-        if (!activeOpBefore && !activeOpAfter && !revisionChanged) {
-          const incompleteInstall = data.manifest?.phase !== "ready";
-          const pinnedDrift =
-            current.tlsSecurity === "pinned" &&
-            (data.manifest?.tlsSecurity !== "pinned" ||
-              data.manifest?.sni !== current.sni ||
-              (current.certSha256 && data.certSha256 !== current.certSha256));
-          const echDrift =
-            current.ech === true &&
-            (data.manifest?.ech !== true ||
-              data.manifest?.echPublicName !== current.echPublicName ||
-              (current.echConfig && data.echConfig !== current.echConfig));
-          const drift =
-            incompleteInstall ||
-            data.configHash !== digest(serverConfig(s, current)) ||
-            data.manifest?.nodeId !== current.id ||
-            data.manifest?.hopping !== current.hopping ||
-            data.manifest?.port !== current.port ||
-            pinnedDrift ||
-            echDrift;
-          if (drift)
-            s.alert(
-              current.id,
-              "drift",
-              incompleteInstall
-                ? "Remote deployment is incomplete and differs from the platform configuration."
-                : "Remote configuration differs from the platform configuration.",
-            );
-          else s.resolveAlert(current.id, "drift");
+            reachable: 1,
+          });
+          const current = s.get(h.id)!;
           s.put(
-            "node",
+            "host",
             {
               ...strip(current),
-              service: data.service,
-              drift,
               lastSeen: at,
-              ...(data.service ? {} : { online: {} }),
-            },
-            {
-              ...s.secrets(current.id),
-              observedConfig:
-                typeof data.config === "string" ? data.config : "",
-            },
-            current.id,
-          );
-        } else {
-          s.put(
-            "node",
-            {
-              ...strip(current),
-              service: data.service,
-              lastSeen: at,
-              ...(data.service ? {} : { online: {} }),
+              reachable: true,
+              uptime: data.uptime,
+              cpu,
+              memory: data.memory,
+              disk: data.disk,
+              cpuTotal: data.cpuTotal,
+              cpuIdle: data.cpuIdle,
             },
             undefined,
-            current.id,
+            h.id,
           );
+        })
+        .immediate();
+      s.resolveAlert(h.id, "unreachable");
+      s.resolveAlert(h.id, "stale");
+      if (n && data.operationLockBusy !== true) {
+        const current = s.get(n.id);
+        const latestHost = s.get(h.id);
+        const activeOpAfter = !!s.db
+          .query<{ id: string }, [string]>(
+            "SELECT id FROM tasks WHERE host=? AND kind!='kick' AND state='running' LIMIT 1",
+          )
+          .get(h.id);
+        const revisionChanged =
+          !current ||
+          current.deleted ||
+          current.deleting ||
+          !latestHost ||
+          latestHost.deleted ||
+          nodeVerifiedRevision(s, current, latestHost) !== initialRevision;
+        if (current && !current.deleted && !current.deleting) {
+          if (!activeOpBefore && !activeOpAfter && !revisionChanged) {
+            const incompleteInstall = data.manifest?.phase !== "ready";
+            const pinnedDrift =
+              current.tlsSecurity === "pinned" &&
+              (data.manifest?.tlsSecurity !== "pinned" ||
+                data.manifest?.sni !== current.sni ||
+                (current.certSha256 && data.certSha256 !== current.certSha256));
+            const echDrift =
+              current.ech === true &&
+              (data.manifest?.ech !== true ||
+                data.manifest?.echPublicName !== current.echPublicName ||
+                (current.echConfig && data.echConfig !== current.echConfig));
+            const drift =
+              incompleteInstall ||
+              data.configHash !== digest(serverConfig(s, current)) ||
+              data.manifest?.nodeId !== current.id ||
+              data.manifest?.hopping !== current.hopping ||
+              data.manifest?.port !== current.port ||
+              pinnedDrift ||
+              echDrift;
+            if (drift)
+              s.alert(
+                current.id,
+                "drift",
+                incompleteInstall
+                  ? "Remote deployment is incomplete and differs from the platform configuration."
+                  : "Remote configuration differs from the platform configuration.",
+              );
+            else s.resolveAlert(current.id, "drift");
+            s.put(
+              "node",
+              {
+                ...strip(current),
+                service: data.service,
+                drift,
+                lastSeen: at,
+                ...(data.service ? {} : { online: {} }),
+              },
+              {
+                ...s.secrets(current.id),
+                observedConfig:
+                  typeof data.config === "string" ? data.config : "",
+              },
+              current.id,
+            );
+          } else {
+            s.put(
+              "node",
+              {
+                ...strip(current),
+                service: data.service,
+                lastSeen: at,
+                ...(data.service ? {} : { online: {} }),
+              },
+              undefined,
+              current.id,
+            );
+          }
         }
-      }
-      if (
-        data.service &&
-        typeof data.serviceEpoch === "string" &&
-        data.serviceEpoch.length > 0
-      ) {
-        try {
-          // /traffic tx is client upload (server inbound); rx is client download (server outbound).
-          const traffic = (await statsApi(s, n, "/traffic")) as Record<
-            string,
-            { tx: number; rx: number }
-          >;
-          const online = await statsApi(s, n, "/online");
-          s.db
-            .transaction(() => {
-              const totals = Object.values(traffic).reduce(
-                (v, c) => ({
-                  inbound: v.inbound + c.tx,
-                  outbound: v.outbound + c.rx,
-                }),
-                { inbound: 0, outbound: 0 },
-              );
-              const total = nodeDelta(
-                s,
-                n.id,
-                data.boot + ":" + data.serviceEpoch,
-                totals.inbound,
-                totals.outbound,
-                at,
-              );
-              for (const [id, counter] of Object.entries(traffic)) {
-                const user = s.get(id);
-                if (!user || user.kind !== "user") continue;
-                const delta = addObservation(
+        if (
+          data.service &&
+          typeof data.serviceEpoch === "string" &&
+          data.serviceEpoch.length > 0
+        ) {
+          try {
+            // /traffic tx is client upload (server inbound); rx is client download (server outbound).
+            const traffic = (await statsApi(
+              s,
+              n,
+              "/traffic",
+              undefined,
+              sshClient,
+            )) as Record<string, { tx: number; rx: number }>;
+            const online = await statsApi(
+              s,
+              n,
+              "/online",
+              undefined,
+              sshClient,
+            );
+            s.db
+              .transaction(() => {
+                const totals = Object.values(traffic).reduce(
+                  (v, c) => ({
+                    inbound: v.inbound + c.tx,
+                    outbound: v.outbound + c.rx,
+                  }),
+                  { inbound: 0, outbound: 0 },
+                );
+                const total = nodeDelta(
                   s,
-                  user,
-                  `node:${n.id}:user:${id}`,
+                  n.id,
                   data.boot + ":" + data.serviceEpoch,
-                  counter.tx,
-                  counter.rx,
+                  totals.inbound,
+                  totals.outbound,
                   at,
                 );
-                sample(s, id, at, delta.inbound, delta.outbound);
-              }
-              sample(s, n.id, at, total.inbound, total.outbound);
-              const current = s.get(n.id)!;
-              s.put(
-                "node",
-                { ...strip(current), online, trafficSeen: at },
-                undefined,
-                n.id,
-              );
-            })
-            .immediate();
-          s.resolveAlert(n.id, "stats");
-          const now = Date.now();
-          const nodes = s.list("node");
-          const hostsById = new Map(
-            s.list("host").map((host) => [host.id, host]),
-          );
-          for (const u of s.list("user")) {
-            if (
-              u.nodeIds.includes(n.id) &&
-              !isUserStale(u, nodes, hostsById, now)
-            )
-              s.resolveAlert(u.id, "stale");
+                for (const [id, counter] of Object.entries(traffic)) {
+                  const user = s.get(id);
+                  if (!user || user.kind !== "user") continue;
+                  const delta = addObservation(
+                    s,
+                    user,
+                    `node:${n.id}:user:${id}`,
+                    data.boot + ":" + data.serviceEpoch,
+                    counter.tx,
+                    counter.rx,
+                    at,
+                  );
+                  sample(s, id, at, delta.inbound, delta.outbound);
+                }
+                sample(s, n.id, at, total.inbound, total.outbound);
+                const current = s.get(n.id)!;
+                s.put(
+                  "node",
+                  { ...strip(current), online, trafficSeen: at },
+                  undefined,
+                  n.id,
+                );
+              })
+              .immediate();
+            s.resolveAlert(n.id, "stats");
+            const now = Date.now();
+            const nodes = s.list("node");
+            const hostsById = new Map(
+              s.list("host").map((host) => [host.id, host]),
+            );
+            for (const u of s.list("user")) {
+              if (
+                u.nodeIds.includes(n.id) &&
+                !isUserStale(u, nodes, hostsById, now)
+              )
+                s.resolveAlert(u.id, "stale");
+            }
+          } catch {
+            s.alert(
+              n.id,
+              "stats",
+              "Traffic Stats API collection failed; host SSH remains reachable.",
+            );
           }
-        } catch {
-          s.alert(
-            n.id,
-            "stats",
-            "Traffic Stats API collection failed; host SSH remains reachable.",
-          );
         }
+        if (!data.service && h.enabled && n.enabled)
+          s.alert(n.id, "service", "Hysteria 2 service is not running.");
+        else s.resolveAlert(n.id, "service");
       }
-      if (!data.service && h.enabled && n.enabled)
-        s.alert(n.id, "service", "Hysteria 2 service is not running.");
-      else s.resolveAlert(n.id, "service");
-    }
+    };
+    if (runner) await runCollection();
+    else await withHost(s, h, runCollection);
   } catch (error) {
     s.db
       .transaction(() => {
@@ -427,12 +414,28 @@ function enforce(s: Store) {
   const now = Date.now();
   const hostsById = new Map(s.list("host").map((h) => [h.id, h]));
   const nodes = s.list("node");
+  const usageById = new Map<string, Usage>(
+    s.db
+      .query<Usage, []>("SELECT * FROM usage")
+      .all()
+      .map((row) => [row.id, row]),
+  );
+  const isExhausted = (e: Entity) =>
+    e.quota.limit !== null &&
+    counted(e.quota, usageById.get(e.id) ?? usage(s, e)) >= e.quota.limit;
   for (const u of s.list("user")) {
-    if (exhausted(s, u))
+    const uExhausted = isExhausted(u);
+    if (uExhausted)
       s.alert(u.id, "quota", "User traffic allowance exhausted.");
     else s.resolveAlert(u.id, "quota");
-    if (!userAllowed(s, u)) {
-      for (const n of nodes) if (n.online?.[u.id]) queueKick(s, n, [u.id]);
+    const allowed =
+      !u.deleted &&
+      u.enabled &&
+      (!u.expires || Date.parse(u.expires) > now) &&
+      !uExhausted;
+    if (!allowed) {
+      for (const n of nodes)
+        if (n.online?.[u.id]) queueKick(s, n.hostId, n.id, [u.id]);
     }
     if (isUserStale(u, nodes, hostsById, now))
       s.alert(
@@ -443,10 +446,10 @@ function enforce(s: Store) {
     else s.resolveAlert(u.id, "stale");
   }
   for (const h of hostsById.values()) {
-    if (exhausted(s, h)) {
+    if (isExhausted(h)) {
       s.alert(h.id, "quota", "VPS traffic allowance exhausted.");
       for (const n of nodes.filter((n) => n.hostId === h.id))
-        queueKick(s, n, Object.keys(n.online || {}));
+        queueKick(s, n.hostId, n.id, Object.keys(n.online || {}));
     } else s.resolveAlert(h.id, "quota");
     if (
       !h.deleting &&
@@ -461,15 +464,6 @@ function enforce(s: Store) {
       );
     else s.resolveAlert(h.id, "stale");
   }
-}
-function queueKick(s: Store, n: Entity, ids: string[]) {
-  if (!ids.length) return;
-  const pending = s.db
-    .query(
-      "SELECT id FROM tasks WHERE host=? AND kind='kick' AND state IN ('queued','running') AND payload=?",
-    )
-    .get(n.hostId, JSON.stringify({ nodeId: n.id, userIds: ids }));
-  if (!pending) enqueue(s, n.hostId, "kick", { nodeId: n.id, userIds: ids });
 }
 const EXCLUDED_IFACE_PREFIXES = [
   "tun",

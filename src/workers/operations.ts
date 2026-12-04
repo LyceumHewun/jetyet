@@ -30,6 +30,27 @@ type LiveAttestation = {
   deploymentId: string;
 };
 
+function extractSecurityFields(
+  options: DeploymentOptions,
+  actual: Record<string, unknown>,
+) {
+  const pinned = options.tlsSecurity === "pinned";
+  return {
+    certSha256:
+      pinned && typeof actual.certSha256 === "string" ? actual.certSha256 : "",
+    certSpkiSha256:
+      pinned && typeof actual.certSpkiSha256 === "string"
+        ? actual.certSpkiSha256
+        : "",
+    echConfig:
+      options.ech && typeof actual.echConfig === "string"
+        ? actual.echConfig
+        : "",
+    deploymentId:
+      typeof actual.deploymentId === "string" ? actual.deploymentId : "",
+  };
+}
+
 function extractAttestation(
   options: DeploymentOptions,
   actual: Record<string, unknown>,
@@ -41,28 +62,17 @@ function extractAttestation(
     typeof actual.version !== "string"
   )
     return null;
-  const certSha256 =
-    options.tlsSecurity === "pinned" && typeof actual.certSha256 === "string"
-      ? actual.certSha256
-      : "";
-  const certSpkiSha256 =
+  const fields = extractSecurityFields(options, actual);
+  if (
     options.tlsSecurity === "pinned" &&
-    typeof actual.certSpkiSha256 === "string"
-      ? actual.certSpkiSha256
-      : "";
-  const echConfig =
-    options.ech && typeof actual.echConfig === "string" ? actual.echConfig : "";
-  if (options.tlsSecurity === "pinned" && (!certSha256 || !certSpkiSha256))
+    (!fields.certSha256 || !fields.certSpkiSha256)
+  )
     return null;
-  if (options.ech && !echConfig) return null;
+  if (options.ech && !fields.echConfig) return null;
   return {
-    certSha256,
-    certSpkiSha256,
-    echConfig,
+    ...fields,
     configHash: actual.configHash,
     version: actual.version,
-    deploymentId:
-      typeof actual.deploymentId === "string" ? actual.deploymentId : "",
   };
 }
 
@@ -71,26 +81,14 @@ function matchesAttestation(
   actual: Record<string, unknown>,
   attested: LiveAttestation,
 ) {
-  const actualCertSha =
-    options.tlsSecurity === "pinned" && typeof actual.certSha256 === "string"
-      ? actual.certSha256
-      : "";
-  const actualSpki =
-    options.tlsSecurity === "pinned" &&
-    typeof actual.certSpkiSha256 === "string"
-      ? actual.certSpkiSha256
-      : "";
-  const actualEch =
-    options.ech && typeof actual.echConfig === "string" ? actual.echConfig : "";
-  const actualDeploymentId =
-    typeof actual.deploymentId === "string" ? actual.deploymentId : "";
+  const fields = extractSecurityFields(options, actual);
   return (
     actual.configHash === attested.configHash &&
     actual.version === attested.version &&
-    actualDeploymentId === attested.deploymentId &&
-    actualCertSha === attested.certSha256 &&
-    actualSpki === attested.certSpkiSha256 &&
-    actualEch === attested.echConfig
+    fields.deploymentId === attested.deploymentId &&
+    fields.certSha256 === attested.certSha256 &&
+    fields.certSpkiSha256 === attested.certSpkiSha256 &&
+    fields.echConfig === attested.echConfig
   );
 }
 
@@ -169,27 +167,12 @@ function verifiedSecurityFields(
   actual: Record<string, unknown>,
   attested: LiveAttestation | null,
 ) {
-  const deploymentId =
-    attested?.deploymentId ??
-    (typeof actual.deploymentId === "string" ? actual.deploymentId : "");
+  const fields = attested ?? extractSecurityFields(options, actual);
   return {
-    certSha256:
-      options.tlsSecurity === "pinned"
-        ? (attested?.certSha256 ??
-          (typeof actual.certSha256 === "string" ? actual.certSha256 : ""))
-        : "",
-    certSpkiSha256:
-      options.tlsSecurity === "pinned"
-        ? (attested?.certSpkiSha256 ??
-          (typeof actual.certSpkiSha256 === "string"
-            ? actual.certSpkiSha256
-            : ""))
-        : "",
-    echConfig: options.ech
-      ? (attested?.echConfig ??
-        (typeof actual.echConfig === "string" ? actual.echConfig : ""))
-      : "",
-    ...(deploymentId ? { deploymentId } : {}),
+    certSha256: fields.certSha256,
+    certSpkiSha256: fields.certSpkiSha256,
+    echConfig: fields.echConfig,
+    ...(fields.deploymentId ? { deploymentId: fields.deploymentId } : {}),
   };
 }
 

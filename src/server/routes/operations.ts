@@ -5,13 +5,7 @@ import { revokePortalAccess } from "../sign-in";
 import { enqueue, kickUser } from "../tasks";
 import type { Routes } from "./context";
 
-export function registerOperationsRoutes({
-  app,
-  s,
-  entity,
-  view,
-  checked,
-}: Routes) {
+export function registerOperationsRoutes({ app, s, entity, view }: Routes) {
   function unassign(ids: string[]) {
     for (const user of s.list("user")) {
       const nodeIds = user.nodeIds.filter((id: string) => !ids.includes(id));
@@ -183,46 +177,58 @@ export function registerOperationsRoutes({
     return c.json({ ok: true });
   });
 
-  function entityMeta(id: string | null | undefined) {
-    if (!id) {
-      return {
-        entityName: null,
-        entityKind: null,
-        entityDeleted: false,
-        entityHostId: null,
-      };
+  type EntityMeta = {
+    entityName: string | null;
+    entityKind: string | null;
+    entityDeleted: boolean;
+    entityHostId: string | null;
+  };
+  const emptyMeta: EntityMeta = {
+    entityName: null,
+    entityKind: null,
+    entityDeleted: false,
+    entityHostId: null,
+  };
+  const deletedMeta: EntityMeta = {
+    entityName: null,
+    entityKind: null,
+    entityDeleted: true,
+    entityHostId: null,
+  };
+  function batchEntityMeta(ids: Array<string | null | undefined>) {
+    const map = new Map<string, EntityMeta>();
+    const lookupIds: string[] = [];
+    for (const id of ids) {
+      if (!id || map.has(id)) continue;
+      if (id === "platform" || id === "control-plane") {
+        map.set(id, { ...emptyMeta, entityKind: id });
+      } else {
+        map.set(id, deletedMeta);
+        lookupIds.push(id);
+      }
     }
-    if (id === "platform") {
-      return {
-        entityName: null,
-        entityKind: "platform",
-        entityDeleted: false,
-        entityHostId: null,
-      };
+    if (lookupIds.length) {
+      const placeholders = lookupIds.map(() => "?").join(",");
+      const rows = s.db
+        .query<
+          { id: string; kind: string; data: string; deleted: number },
+          string[]
+        >(
+          `SELECT id, kind, data, deleted FROM entities WHERE id IN (${placeholders})`,
+        )
+        .all(...lookupIds);
+      for (const r of rows) {
+        const d = JSON.parse(r.data);
+        map.set(r.id, {
+          entityName: d.name ?? d.username ?? r.id,
+          entityKind: r.kind,
+          entityDeleted: !!r.deleted,
+          entityHostId: r.kind === "node" ? (d.hostId ?? null) : null,
+        });
+      }
     }
-    if (id === "control-plane") {
-      return {
-        entityName: null,
-        entityKind: "control-plane",
-        entityDeleted: false,
-        entityHostId: null,
-      };
-    }
-    const e = s.get(id);
-    if (!e) {
-      return {
-        entityName: null,
-        entityKind: null,
-        entityDeleted: true,
-        entityHostId: null,
-      };
-    }
-    return {
-      entityName: e.name ?? e.username ?? id,
-      entityKind: e.kind,
-      entityDeleted: e.deleted,
-      entityHostId: e.kind === "node" ? (e.hostId ?? null) : null,
-    };
+    return (id: string | null | undefined): EntityMeta =>
+      id ? (map.get(id) ?? deletedMeta) : emptyMeta;
   }
 
   function parsePage(
@@ -242,6 +248,26 @@ export function registerOperationsRoutes({
         ? Math.floor(rawOff)
         : (page - 1) * pageSize;
     return { page, pageSize, offset };
+  }
+  function pagedResponse<T>(
+    items: T[],
+    total: number,
+    page: number,
+    pageSize: number,
+    offset: number,
+    extra?: Record<string, unknown>,
+  ) {
+    const nextOffset = offset + items.length;
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      offset,
+      nextOffset,
+      hasMore: nextOffset < total,
+      ...extra,
+    };
   }
 
   app.get("/api/activity/alerts", (c) => {
@@ -298,22 +324,25 @@ export function registerOperationsRoutes({
       .all()
       .map((r) => r.code);
 
-    return c.json({
-      items: rows.map((a) => ({ ...a, ...entityMeta(a.entity) })),
-      total,
-      page,
-      pageSize,
-      offset,
-      nextOffset: offset + rows.length,
-      hasMore: offset + rows.length < total,
-      counts: {
-        open: countRow?.open ?? 0,
-        unread: countRow?.unread ?? 0,
-        closed: countRow?.closed ?? 0,
-        all: countRow?.total_count ?? 0,
-      },
-      codes,
-    });
+    const metaFor = batchEntityMeta(rows.map((a) => a.entity));
+    return c.json(
+      pagedResponse(
+        rows.map((a) => ({ ...a, ...metaFor(a.entity) })),
+        total,
+        page,
+        pageSize,
+        offset,
+        {
+          counts: {
+            open: countRow?.open ?? 0,
+            unread: countRow?.unread ?? 0,
+            closed: countRow?.closed ?? 0,
+            all: countRow?.total_count ?? 0,
+          },
+          codes,
+        },
+      ),
+    );
   });
 
   app.get("/api/activity/tasks", (c) => {
@@ -378,29 +407,32 @@ export function registerOperationsRoutes({
       )
       .get();
 
-    return c.json({
-      items: rows.map((t) => {
-        const meta = entityMeta(t.host);
-        return {
-          ...t,
-          hostName: meta.entityName,
-          hostDeleted: meta.entityDeleted,
-        };
-      }),
-      total,
-      page,
-      pageSize,
-      offset,
-      nextOffset: offset + rows.length,
-      hasMore: offset + rows.length < total,
-      counts: {
-        all: nonKickCounts?.total_count ?? 0,
-        active: nonKickCounts?.active ?? 0,
-        failed: nonKickCounts?.failed ?? 0,
-        succeeded: nonKickCounts?.succeeded ?? 0,
-        hiddenKicks: nonKickCounts?.hiddenKicks ?? 0,
-      },
-    });
+    const metaFor = batchEntityMeta(rows.map((t) => t.host));
+    return c.json(
+      pagedResponse(
+        rows.map((t) => {
+          const meta = metaFor(t.host);
+          return {
+            ...t,
+            hostName: meta.entityName,
+            hostDeleted: meta.entityDeleted,
+          };
+        }),
+        total,
+        page,
+        pageSize,
+        offset,
+        {
+          counts: {
+            all: nonKickCounts?.total_count ?? 0,
+            active: nonKickCounts?.active ?? 0,
+            failed: nonKickCounts?.failed ?? 0,
+            succeeded: nonKickCounts?.succeeded ?? 0,
+            hiddenKicks: nonKickCounts?.hiddenKicks ?? 0,
+          },
+        },
+      ),
+    );
   });
 
   app.get("/api/activity/events", (c) => {
@@ -467,15 +499,16 @@ export function registerOperationsRoutes({
         .all(pageSize, offset);
     }
 
-    return c.json({
-      items: rows.map((ev) => ({ ...ev, ...entityMeta(ev.entity) })),
-      total,
-      page,
-      pageSize,
-      offset,
-      nextOffset: offset + rows.length,
-      hasMore: offset + rows.length < total,
-    });
+    const metaFor = batchEntityMeta(rows.map((ev) => ev.entity));
+    return c.json(
+      pagedResponse(
+        rows.map((ev) => ({ ...ev, ...metaFor(ev.entity) })),
+        total,
+        page,
+        pageSize,
+        offset,
+      ),
+    );
   });
 
   const MINUTE = 60_000;

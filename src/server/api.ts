@@ -2,11 +2,14 @@ import { SQLiteError } from "bun:sqlite";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
-  exhausted,
+  counted,
+  isStaleTime,
+  isUserStale,
   nodeAllowed,
   refreshPeriods,
   usage,
   userAllowed,
+  type Usage,
 } from "./accounting";
 import { digest, same } from "./crypto";
 import { DATABASE_BUSY_TIMEOUT_MS, type Entity, type Store } from "./db";
@@ -27,6 +30,8 @@ import {
   subscriptionNodes,
 } from "./subscriptions";
 import type { TemplateFormat } from "../shared/schemas";
+
+const authBodySchema = z.object({ auth: z.string().max(2048) });
 
 export function createApp(s: Store) {
   seedTemplate(s);
@@ -74,6 +79,21 @@ export function createApp(s: Store) {
   });
   const { isAdmin, sessionUser } = registerSignIn(app, s);
   registerPortalRoutes(app, s, sessionUser);
+  const userByToken = (rawToken: string, kind: "vpn" | "sub") => {
+    const row = s.db
+      .query<{ entity: string }, [string, string]>(
+        "SELECT entity FROM token_index WHERE hash=? AND kind=?",
+      )
+      .get(digest(rawToken), kind);
+    const candidate = row ? s.get(row.entity) : null;
+    const secretKey = kind === "vpn" ? "vpnToken" : "subscriptionToken";
+    return candidate &&
+      candidate.kind === "user" &&
+      !candidate.deleted &&
+      same(rawToken, s.secrets(candidate.id)[secretKey])
+      ? candidate
+      : undefined;
+  };
   app.post("/auth/hysteria/:node/:secret", async (c) => {
     const verifiedNode = () => {
       const n = s.get(c.req.param("node"));
@@ -102,9 +122,7 @@ export function createApp(s: Store) {
         const { node: n, probeToken } = verified;
         if (!input) {
           try {
-            input = z
-              .object({ auth: z.string().max(2048) })
-              .parse(JSON.parse(body ?? ""));
+            input = authBodySchema.parse(JSON.parse(body ?? ""));
           } catch {
             return c.json({ ok: false }, 400);
           }
@@ -113,19 +131,7 @@ export function createApp(s: Store) {
         if (!nodeAllowed(s, n)) return c.json({ ok: false });
         if (same(input.auth, probeToken))
           return c.json({ ok: true, id: `probe:${n.id}` });
-        const row = s.db
-          .query<{ entity: string }, [string, string]>(
-            "SELECT entity FROM token_index WHERE hash=? AND kind=?",
-          )
-          .get(digest(input.auth), "vpn");
-        const candidate = row ? s.get(row.entity) : null;
-        const u =
-          candidate &&
-          candidate.kind === "user" &&
-          !candidate.deleted &&
-          same(input.auth, s.secrets(candidate.id).vpnToken)
-            ? candidate
-            : undefined;
+        const u = userByToken(input.auth, "vpn");
         if (u && u.nodeIds.includes(n.id) && userAllowed(s, u)) {
           const first = s.db
             .query("SELECT 1 FROM first_auth WHERE node=? AND user=?")
@@ -156,19 +162,7 @@ export function createApp(s: Store) {
     c.header("Cache-Control", "private, no-store");
     c.header("Vary", "User-Agent");
     const rawToken = c.req.param("token");
-    const row = s.db
-      .query<{ entity: string }, [string, string]>(
-        "SELECT entity FROM token_index WHERE hash=? AND kind=?",
-      )
-      .get(digest(rawToken), "sub");
-    const candidate = row ? s.get(row.entity) : null;
-    const u =
-      candidate &&
-      candidate.kind === "user" &&
-      !candidate.deleted &&
-      same(rawToken, s.secrets(candidate.id).subscriptionToken)
-        ? candidate
-        : undefined;
+    const u = userByToken(rawToken, "sub");
     if (!u || !u.enabled || (u.expires && Date.parse(u.expires) <= Date.now()))
       return c.text("Subscription unavailable", 403);
     refreshPeriods(s);
@@ -245,45 +239,49 @@ export function createApp(s: Store) {
   });
   const view = (
     e: Entity,
-    state?: { nodes: Entity[]; hosts: Map<string, Entity> },
+    state?: {
+      nodes: Entity[];
+      hosts: Map<string, Entity>;
+      usageById?: Map<string, Usage>;
+      staleReadyNodeIds?: Set<string>;
+    },
   ) => {
     if (!["host", "user"].includes(e.kind)) return { ...e };
-    const stale = (last: number | undefined, created: number) =>
-      Date.now() - (last || created) > 180000;
+    const now = Date.now();
     const usageStale =
       e.kind === "host"
         ? !e.deleted &&
           !e.deleting &&
           !!e.fingerprint &&
           e.enabled &&
-          stale(e.lastSeen, e.created)
-        : !e.deleted &&
-          !e.deleting &&
-          e.enabled &&
-          (state?.nodes ?? s.list("node")).some((n) => {
-            if (
-              !e.nodeIds.includes(n.id) ||
-              !n.enabled ||
-              n.status !== "ready" ||
-              n.deleting ||
-              n.service === false ||
-              !stale(n.trafficSeen, n.created)
+          isStaleTime(e.lastSeen, e.created, now)
+        : state?.staleReadyNodeIds
+          ? !e.deleted &&
+            !e.deleting &&
+            e.enabled &&
+            (e.nodeIds as string[]).some((id) =>
+              state.staleReadyNodeIds!.has(id),
             )
-              return false;
-            const h = state ? state.hosts.get(n.hostId) : s.get(n.hostId);
-            return !!h && !h.deleted && !h.deleting && h.enabled && !!h.fingerprint;
-          });
-    return { ...e, usage: usage(s, e), exhausted: exhausted(s, e), usageStale };
+          : isUserStale(
+              e,
+              state?.nodes ?? s.list("node"),
+              state?.hosts ??
+                new Map(s.list("host").map((host) => [host.id, host])),
+              now,
+            );
+    const u = state?.usageById?.get(e.id) ?? usage(s, e);
+    const isExhausted = e.quota.limit !== null && counted(e.quota, u) >= e.quota.limit;
+    return { ...e, usage: u, exhausted: isExhausted, usageStale };
   };
   app.get("/api/state", (c) => {
     const now = Date.now();
+    const workers = s.db
+      .query<{ name: string; at: number }, []>("SELECT * FROM heartbeats")
+      .all();
+    const hbByName = new Map(workers.map((w) => [w.name, w.at]));
     for (const name of ["monitor", "operations"]) {
-      const hb = s.db
-        .query<{ at: number }, [string]>(
-          "SELECT at FROM heartbeats WHERE name=?",
-        )
-        .get(name);
-      if (!hb || now - hb.at > 30000)
+      const at = hbByName.get(name);
+      if (at === undefined || now - at > 30000)
         s.alert(
           "platform",
           `worker-${name}`,
@@ -305,33 +303,45 @@ export function createApp(s: Store) {
       } catch {}
     }
     const recentCutoff = now - 86400000;
-    const openAlerts =
-      s.db
-        .query<{ c: number }, []>(
-          "SELECT COUNT(*) AS c FROM alerts WHERE closed IS NULL",
-        )
-        .get()?.c ?? 0;
-    const unreadAlerts =
-      s.db
-        .query<{ c: number }, []>(
-          "SELECT COUNT(*) AS c FROM alerts WHERE closed IS NULL AND seen=0",
-        )
-        .get()?.c ?? 0;
-    const activeTasks =
-      s.db
-        .query<{ c: number }, []>(
-          "SELECT COUNT(*) AS c FROM tasks WHERE state IN ('queued','running')",
-        )
-        .get()?.c ?? 0;
-    const failedTasks24h =
-      s.db
-        .query<{ c: number }, [number]>(
-          "SELECT COUNT(*) AS c FROM tasks WHERE state='failed' AND updated>=?",
-        )
-        .get(recentCutoff)?.c ?? 0;
+    const alertCounts = s.db
+      .query<{ openAlerts: number; unreadAlerts: number }, []>(
+        "SELECT COUNT(*) AS openAlerts, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unreadAlerts FROM alerts WHERE closed IS NULL",
+      )
+      .get();
+    const taskCounts = s.db
+      .query<{ activeTasks: number; failedTasks24h: number }, [number]>(
+        "SELECT COALESCE(SUM(CASE WHEN state IN ('queued','running') THEN 1 ELSE 0 END),0) AS activeTasks, COALESCE(SUM(CASE WHEN state='failed' AND updated>=? THEN 1 ELSE 0 END),0) AS failedTasks24h FROM tasks WHERE state IN ('queued','running','failed')",
+      )
+      .get(recentCutoff);
     const hosts = s.list("host");
     const nodes = s.list("node");
-    const state = { nodes, hosts: new Map(hosts.map((host) => [host.id, host])) };
+    const hostsMap = new Map(hosts.map((host) => [host.id, host]));
+    const staleReadyNodeIds = new Set<string>();
+    for (const n of nodes) {
+      if (
+        n.enabled &&
+        n.status === "ready" &&
+        !n.deleting &&
+        n.service !== false &&
+        isStaleTime(n.trafficSeen, n.created, now)
+      ) {
+        const h = hostsMap.get(n.hostId);
+        if (h && !h.deleted && !h.deleting && h.enabled && !!h.fingerprint)
+          staleReadyNodeIds.add(n.id);
+      }
+    }
+    const usageById = new Map<string, Usage>(
+      s.db
+        .query<Usage, []>("SELECT * FROM usage")
+        .all()
+        .map((row) => [row.id, row]),
+    );
+    const state = {
+      nodes,
+      hosts: hostsMap,
+      usageById,
+      staleReadyNodeIds,
+    };
     return c.json({
       controlPlane,
       hosts: hosts.map((host) => view(host, state)),
@@ -346,7 +356,7 @@ export function createApp(s: Store) {
         body: e.body,
         draft: e.draft,
       })),
-      workers: s.db.query("SELECT * FROM heartbeats").all(),
+      workers,
       alerts: s.db
         .query(
           "SELECT * FROM alerts WHERE closed IS NULL ORDER BY last DESC, first DESC LIMIT 100",
@@ -358,10 +368,10 @@ export function createApp(s: Store) {
         )
         .all(recentCutoff),
       activitySummary: {
-        openAlerts,
-        unreadAlerts,
-        activeTasks,
-        failedTasks24h,
+        openAlerts: alertCounts?.openAlerts ?? 0,
+        unreadAlerts: alertCounts?.unreadAlerts ?? 0,
+        activeTasks: taskCounts?.activeTasks ?? 0,
+        failedTasks24h: taskCounts?.failedTasks24h ?? 0,
       },
       origin: s.config.origin,
     });
