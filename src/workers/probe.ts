@@ -1,12 +1,14 @@
+import { rmSync } from "node:fs";
 import {
   chmod,
   copyFile,
   mkdtemp,
   realpath,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
@@ -18,10 +20,37 @@ import {
 import { hasEch, hasPinnedTls } from "../server/subscriptions";
 import type { Entity, Store } from "../server/db";
 
-async function checkBinaryVersion(
-  binaryPath: string,
-  ech: boolean,
-): Promise<void> {
+type CachedProbeBinary = {
+  snapshotPath: string;
+  snapshotDir: string | null;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  version: string;
+};
+
+const probeBinaryCache = new Map<string, CachedProbeBinary>();
+const inFlightPrepare = new Map<string, Promise<CachedProbeBinary>>();
+const ownedSnapshotDirs = new Set<string>();
+let cleanupRegistered = false;
+
+function registerProbeCacheCleanup() {
+  if (cleanupRegistered) return;
+  cleanupRegistered = true;
+  process.on("exit", () => {
+    for (const dir of ownedSnapshotDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+    ownedSnapshotDirs.clear();
+    probeBinaryCache.clear();
+  });
+}
+
+async function checkBinaryVersion(binaryPath: string): Promise<string> {
   const proc = Bun.spawn([binaryPath, "version"], {
     stdout: "pipe",
     stderr: "pipe",
@@ -48,6 +77,10 @@ async function checkBinaryVersion(
     throw Error(
       "Management host Hysteria 2 binary must be v2.6.4 or later to probe pinned nodes",
     );
+  return version;
+}
+
+function assertEchVersion(version: string, ech: boolean) {
   if (ech && compareHysteriaVersion(version, MIN_ECH_VERSION) < 0)
     throw Error(
       "Management host Hysteria 2 binary must be v2.12.3 or later to probe ECH nodes",
@@ -56,31 +89,117 @@ async function checkBinaryVersion(
 
 async function preparePinnedProbeBinary(
   binary: string,
-  dir: string,
   ech: boolean,
 ): Promise<string> {
   const located = binary.includes("/") ? binary : Bun.which(binary);
   if (!located) throw Error("Management host Hysteria 2 binary was not found");
   const resolved = await realpath(located);
-  const snapshot = join(dir, "hysteria");
-  let candidate = resolved;
-  try {
-    await copyFile(resolved, snapshot);
-    await chmod(snapshot, 0o500);
-    await checkBinaryVersion(snapshot, ech);
-    return snapshot;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    const message = err instanceof Error ? err.message : "";
-    const isNoExec =
-      code === "EACCES" ||
-      code === "EPERM" ||
-      /EACCES|permission denied/i.test(message);
-    if (!isNoExec) throw err;
-    await rm(snapshot, { force: true }).catch(() => {});
+  const st = await stat(resolved);
+  const cached = probeBinaryCache.get(resolved);
+  if (
+    cached &&
+    cached.dev === st.dev &&
+    cached.ino === st.ino &&
+    cached.size === st.size &&
+    cached.mtimeMs === st.mtimeMs &&
+    cached.ctimeMs === st.ctimeMs
+  ) {
+    let exists = false;
+    try {
+      await stat(cached.snapshotPath);
+      exists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      probeBinaryCache.delete(resolved);
+    }
+    if (exists) {
+      assertEchVersion(cached.version, ech);
+      return cached.snapshotPath;
+    }
   }
-  await checkBinaryVersion(candidate, ech);
-  return candidate;
+
+  let pending = inFlightPrepare.get(resolved);
+  if (!pending) {
+    pending = (async () => {
+      registerProbeCacheCleanup();
+      const snapshotDir = await mkdtemp(join(tmpdir(), "jetyet-probe-bin-"));
+      const snapshot = join(snapshotDir, "hysteria");
+      let snapshotPath = resolved;
+      let ownedDir: string | null = null;
+      let version: string;
+      try {
+        try {
+          await copyFile(resolved, snapshot);
+          await chmod(snapshot, 0o500);
+          version = await checkBinaryVersion(snapshot);
+          snapshotPath = snapshot;
+          ownedDir = snapshotDir;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          const message = err instanceof Error ? err.message : "";
+          const isNoExec =
+            code === "EACCES" ||
+            code === "EPERM" ||
+            /EACCES|permission denied/i.test(message);
+          await rm(snapshotDir, { recursive: true, force: true }).catch(
+            () => {},
+          );
+          if (!isNoExec) throw err;
+          version = await checkBinaryVersion(resolved);
+        }
+      } catch (err) {
+        await rm(snapshotDir, { recursive: true, force: true }).catch(
+          () => {},
+        );
+        throw err;
+      }
+
+      if (ownedDir) ownedSnapshotDirs.add(ownedDir);
+      const entry: CachedProbeBinary = {
+        snapshotPath,
+        snapshotDir: ownedDir,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        version,
+      };
+      probeBinaryCache.set(resolved, entry);
+      return entry;
+    })().finally(() => {
+      inFlightPrepare.delete(resolved);
+    });
+    inFlightPrepare.set(resolved, pending);
+  }
+
+  const entry = await pending;
+  assertEchVersion(entry.version, ech);
+  return entry.snapshotPath;
+}
+
+async function waitForPort(
+  port: number,
+  child: ReturnType<typeof Bun.spawn>,
+  timeoutMs = 1500,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) return;
+    const ready = await new Promise<boolean>((resolve) => {
+      const sock = createConnection({ host: "127.0.0.1", port });
+      const done = (ok: boolean) => {
+        sock.removeAllListeners();
+        sock.destroy();
+        resolve(ok);
+      };
+      sock.once("connect", () => done(true));
+      sock.once("error", () => done(false));
+      sock.setTimeout(100, () => done(false));
+    });
+    if (ready || child.exitCode !== null) return;
+    await Bun.sleep(50);
+  }
 }
 
 async function freePort(): Promise<number> {
@@ -112,7 +231,7 @@ export async function probeNode(s: Store, n: Entity) {
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
     const executable = pinned
-      ? await preparePinnedProbeBinary(s.config.hysteriaBinary, dir, ech)
+      ? await preparePinnedProbeBinary(s.config.hysteriaBinary, ech)
       : s.config.hysteriaBinary;
     const path = join(dir, "config.yaml"),
       address = n.address.includes(":") ? `[${n.address}]` : n.address;
@@ -141,7 +260,7 @@ export async function probeNode(s: Store, n: Entity) {
         stdout: "ignore",
         stderr: "ignore",
       });
-      await Bun.sleep(700);
+      await waitForPort(port, child);
       if (child.exitCode === null) break;
       await stopChild(child);
       child = undefined;

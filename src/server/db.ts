@@ -191,6 +191,7 @@ export function storage(config: Config) {
     else insertAlertStmt.run(crypto.randomUUID(), entity, code, message, now, now);
   }
   function resolveAlert(entity: string, code: string) {
+    if (!findAlertStmt.get(entity, code)) return;
     resolveAlertStmt.run(Date.now(), entity, code);
   }
   return {

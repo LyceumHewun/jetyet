@@ -53,6 +53,15 @@ export function kickUser(s: Store, userId: string, onlyNodes?: string[]) {
     queueKick(s, n.hostId, n.id, [userId]);
 }
 export function claim(s: Store, monitor: boolean, owner: string): Task | null {
+  const checkNow = Date.now();
+  const hasWork = s.db
+    .query<{ id: string }, [number, number]>(
+      monitor
+        ? "SELECT id FROM tasks WHERE (state='queued' AND kind='kick' AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1"
+        : "SELECT id FROM tasks WHERE (state='queued' AND kind!='kick' AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1",
+    )
+    .get(checkNow, checkNow);
+  if (!hasWork) return null;
   return s.db
     .transaction(() => {
       const now = Date.now();

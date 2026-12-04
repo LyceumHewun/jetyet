@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { Client } from "ssh2";
+import { digest } from "./crypto";
 import type { Entity, Store } from "./db";
 export const quote = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'";
 const fingerprint = (key: Buffer) =>
@@ -173,6 +174,117 @@ export async function withHost<T>(
     c.end();
   }
 }
+
+type PoolEntry = {
+  key: string;
+  client: Client;
+  busy: boolean;
+  broken: boolean;
+  lastUsed: number;
+};
+
+export class SshPool {
+  private entries = new Map<string, PoolEntry>();
+
+  private hostKey(s: Store, host: Entity): string {
+    const secret = s.secrets(host.id);
+    return digest(
+      JSON.stringify([
+        host.address,
+        host.port,
+        host.username,
+        host.fingerprint ?? "",
+        host.authType,
+        secret.credential ?? "",
+        secret.passphrase ?? "",
+      ]),
+    );
+  }
+
+  private evict(hostId: string, entry: PoolEntry, destroy = true) {
+    if (this.entries.get(hostId) === entry) {
+      this.entries.delete(hostId);
+    }
+    try {
+      if (destroy) entry.client.destroy();
+      else entry.client.end();
+    } catch {}
+  }
+
+  async withHost<T>(
+    s: Store,
+    host: Entity,
+    fn: (c: Client) => Promise<T>,
+  ): Promise<T> {
+    const key = this.hostKey(s, host);
+    const existing = this.entries.get(host.id);
+    if (existing) {
+      if (existing.busy) {
+        return withHost(s, host, fn);
+      }
+      if (existing.key === key && !existing.broken) {
+        existing.busy = true;
+        try {
+          const result = await fn(existing.client);
+          existing.lastUsed = Date.now();
+          existing.busy = false;
+          return result;
+        } catch (error) {
+          const wasBroken = existing.broken;
+          this.evict(host.id, existing, true);
+          if (!wasBroken) throw error;
+        }
+      } else {
+        this.evict(host.id, existing, existing.broken);
+      }
+    }
+
+    const client = await connect(s, host);
+    const entry: PoolEntry = {
+      key,
+      client,
+      busy: true,
+      broken: false,
+      lastUsed: Date.now(),
+    };
+    const drop = () => {
+      entry.broken = true;
+      if (this.entries.get(host.id) === entry) {
+        this.entries.delete(host.id);
+      }
+    };
+    client.on("close", drop);
+    client.on("end", drop);
+    client.on("error", drop);
+    this.entries.set(host.id, entry);
+    try {
+      const result = await fn(client);
+      entry.lastUsed = Date.now();
+      entry.busy = false;
+      return result;
+    } catch (error) {
+      this.evict(host.id, entry, true);
+      throw error;
+    }
+  }
+
+  prune(maxIdleMs = 300_000) {
+    const now = Date.now();
+    for (const [hostId, entry] of this.entries) {
+      if (!entry.busy && now - entry.lastUsed > maxIdleMs) {
+        this.evict(hostId, entry, false);
+      }
+    }
+  }
+
+  closeAll() {
+    for (const [hostId, entry] of this.entries) {
+      this.evict(hostId, entry, false);
+    }
+    this.entries.clear();
+  }
+}
+
 export async function statsApi(
   s: Store,
   node: Entity,
@@ -188,6 +300,30 @@ export async function statsApi(
       host.username !== "root",
     );
     return text.trim() ? JSON.parse(text) : null;
+  };
+  return client ? call(client) : withHost(s, host, call);
+}
+
+export async function statsBatch(
+  s: Store,
+  node: Entity,
+  client?: Client,
+): Promise<{
+  traffic: Record<string, { tx: number; rx: number }>;
+  online: Record<string, number>;
+}> {
+  const host = s.get(node.hostId)!;
+  const authHeader = quote("Authorization: " + s.secrets(node.id).statsSecret);
+  const script = [
+    "set -euo pipefail",
+    `AUTH=${authHeader}`,
+    `T=$(curl --fail --silent --show-error --max-time 15 -H "$AUTH" 'http://127.0.0.1:9999/traffic')`,
+    `O=$(curl --fail --silent --show-error --max-time 15 -H "$AUTH" 'http://127.0.0.1:9999/online')`,
+    `printf '{"traffic":%s,"online":%s}\\n' "\${T:-null}" "\${O:-null}"`,
+  ].join("\n");
+  const call = async (c: Client) => {
+    const text = await execute(c, script, host.username !== "root");
+    return JSON.parse(text);
   };
   return client ? call(client) : withHost(s, host, call);
 }

@@ -708,9 +708,10 @@ describe("property 6: TLS, DNS, version ordering, & Shadowrocket", () => {
     fc.assert(
       fc.property(verArb, verArb, verArb, (a, b, c) => {
         expect(compareHysteriaVersion(a, a)).toBe(0);
-        expect(Math.sign(compareHysteriaVersion(a, b))).toBe(
-          -Math.sign(compareHysteriaVersion(b, a)),
-        );
+        expect(
+          Math.sign(compareHysteriaVersion(a, b)) +
+            Math.sign(compareHysteriaVersion(b, a)),
+        ).toBe(0);
         if (
           compareHysteriaVersion(a, b) <= 0 &&
           compareHysteriaVersion(b, c) <= 0

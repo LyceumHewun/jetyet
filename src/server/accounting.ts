@@ -100,7 +100,7 @@ function previousBoundary(p: Reset, now: number, first: number) {
   const c0 = hkMonthlyBoundary(year, month, p.day, p.hour);
   return c0 <= now ? c0 : hkMonthlyBoundary(year, month - 1, p.day, p.hour);
 }
-export function refreshPeriods(s: Store) {
+export function refreshPeriods(s: Store): boolean {
   const checkNow = Date.now();
   const hasPending = s.db
     .query<{ id: string }, [number]>(
@@ -110,7 +110,8 @@ export function refreshPeriods(s: Store) {
     )
     .get(checkNow);
   // Current periods can be served while another process holds the write lock.
-  if (!hasPending) return;
+  if (!hasPending) return false;
+  let changed = false;
   s.db
     .transaction(() => {
       const now = Date.now();
@@ -123,10 +124,14 @@ export function refreshPeriods(s: Store) {
         .all(now);
       for (const { id } of rows) {
         const e = s.get(id)!;
-        if (usage(s, e).next <= Date.now()) resetUsage(s, e, false);
+        if (usage(s, e).next <= Date.now()) {
+          resetUsage(s, e, false);
+          changed = true;
+        }
       }
     })
     .immediate();
+  return changed;
 }
 export function syncResetPolicy(
   s: Store,

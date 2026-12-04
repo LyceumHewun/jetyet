@@ -21,7 +21,7 @@ import {
   nodeVerifiedRevision,
   serverConfig,
 } from "../server/deployment";
-import { execute, statsApi, withHost } from "../server/ssh";
+import { execute, SshPool, statsApi, statsBatch, withHost } from "../server/ssh";
 import {
   beat,
   claim,
@@ -37,11 +37,23 @@ import base64,fcntl,json,struct,subprocess,time,os,hashlib,re
 ${echKeysParserPy}
 def read(p):
  with open(p) as f:return f.read().strip()
-routes=[]
-for family in ['-4','-6']:
- r=subprocess.run(['ip','-j',family,'route','show','default'],capture_output=True,text=True)
- if r.returncode==0: routes+=json.loads(r.stdout)
-all_ifaces=set(r['dev'] for r in routes if 'dev' in r)
+all_ifaces=set()
+try:
+ for line in read('/proc/net/route').splitlines()[1:]:
+  cols=line.split()
+  if len(cols)>=4 and cols[1]=='00000000' and (int(cols[3],16)&1): all_ifaces.add(cols[0])
+except Exception: pass
+try:
+ for line in read('/proc/net/ipv6_route').splitlines():
+  cols=line.split()
+  if len(cols)>=10 and cols[0]=='0'*32 and cols[1]=='00' and (int(cols[8],16)&1): all_ifaces.add(cols[9])
+except Exception: pass
+if not all_ifaces:
+ routes=[]
+ for family in ['-4','-6']:
+  r=subprocess.run(['ip','-j',family,'route','show','default'],capture_output=True,text=True)
+  if r.returncode==0: routes+=json.loads(r.stdout)
+ all_ifaces=set(r['dev'] for r in routes if 'dev' in r)
 if not all_ifaces: raise Exception('No default-route interface found')
 excluded=('tun','tap','wg','sit','ip6tnl','gif','docker','veth','br-','tailscale')
 filtered={n for n in all_ifaces if not (n=='lo' or any(n.startswith(p) for p in excluded))}
@@ -58,7 +70,10 @@ lock_fd=None
 try:
  lock_fd=os.open('/run/jetyet-operation.lock',os.O_CREAT|os.O_RDWR,0o600)
  fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
- out['service']=subprocess.run(['systemctl','is-active','--quiet','jetyet-hysteria.service']).returncode==0
+ sv=subprocess.run(['systemctl','show','--property=ActiveState','--property=InvocationID','jetyet-hysteria.service'],capture_output=True,text=True).stdout.splitlines()
+ props=dict(line.split('=',1) for line in sv if '=' in line)
+ inv_id=props.get('InvocationID','').strip()
+ out['service']=props.get('ActiveState','').strip()=='active'
  if os.path.exists('/etc/jetyet/manifest.json'):
   out['manifest']=json.loads(read('/etc/jetyet/manifest.json'))
   if os.path.exists('/etc/jetyet/config.yaml'):
@@ -68,12 +83,14 @@ try:
    out['configHash']=None
    out['config']=''
   if os.path.exists('/etc/jetyet/server.crt'):
-   r=subprocess.run(['openssl','x509','-in','/etc/jetyet/server.crt','-outform','DER'],capture_output=True)
-   if r.returncode==0: out['certSha256']=hashlib.sha256(r.stdout).hexdigest()
+   m=re.search(r'-----BEGIN CERTIFICATE-----\\s*([A-Za-z0-9+/=\\s]+?)\\s*-----END CERTIFICATE-----',read('/etc/jetyet/server.crt'))
+   if m:
+    try: out['certSha256']=hashlib.sha256(base64.b64decode(m.group(1))).hexdigest()
+    except Exception: pass
   if os.path.exists('/etc/jetyet/ech.pem'):
    parsed=parse_ech_keys_file('/etc/jetyet/ech.pem')
    if parsed: out['echConfig']=parsed['echConfig']
-  out['serviceEpoch']=subprocess.run(['systemctl','show','--value','--property=InvocationID','jetyet-hysteria.service'],capture_output=True,text=True).stdout.strip()
+  out['serviceEpoch']=inv_id
 except BlockingIOError:
  out['operationLockBusy']=True
 finally:
@@ -89,6 +106,7 @@ export async function collectHost(
   s: Store,
   h: Entity,
   runner?: (script: string) => Promise<string>,
+  sshPool?: SshPool,
 ) {
   const at = Date.now(),
     n = s
@@ -199,6 +217,9 @@ export async function collectHost(
                   : "Remote configuration differs from the platform configuration.",
               );
             else s.resolveAlert(current.id, "drift");
+            const prevSecrets = s.secrets(current.id);
+            const nextObserved =
+              typeof data.config === "string" ? data.config : "";
             s.put(
               "node",
               {
@@ -208,11 +229,9 @@ export async function collectHost(
                 lastSeen: at,
                 ...(data.service ? {} : { online: {} }),
               },
-              {
-                ...s.secrets(current.id),
-                observedConfig:
-                  typeof data.config === "string" ? data.config : "",
-              },
+              nextObserved !== (prevSecrets.observedConfig ?? "")
+                ? { ...prevSecrets, observedConfig: nextObserved }
+                : undefined,
               current.id,
             );
           } else {
@@ -236,20 +255,7 @@ export async function collectHost(
         ) {
           try {
             // /traffic tx is client upload (server inbound); rx is client download (server outbound).
-            const traffic = (await statsApi(
-              s,
-              n,
-              "/traffic",
-              undefined,
-              sshClient,
-            )) as Record<string, { tx: number; rx: number }>;
-            const online = await statsApi(
-              s,
-              n,
-              "/online",
-              undefined,
-              sshClient,
-            );
+            const { traffic, online } = await statsBatch(s, n, sshClient);
             s.db
               .transaction(() => {
                 const totals = Object.values(traffic).reduce(
@@ -318,6 +324,7 @@ export async function collectHost(
       }
     };
     if (runner) await runCollection();
+    else if (sshPool) await sshPool.withHost(s, h, runCollection);
     else await withHost(s, h, runCollection);
   } catch (error) {
     s.db
@@ -414,6 +421,17 @@ function enforce(s: Store) {
   const now = Date.now();
   const hostsById = new Map(s.list("host").map((h) => [h.id, h]));
   const nodes = s.list("node");
+  const openAlerts = new Set(
+    s.db
+      .query<{ entity: string; code: string }, []>(
+        "SELECT entity, code FROM alerts WHERE closed IS NULL",
+      )
+      .all()
+      .map((r) => `${r.entity}:${r.code}`),
+  );
+  const resolveIfOpen = (entity: string, code: string) => {
+    if (openAlerts.has(`${entity}:${code}`)) s.resolveAlert(entity, code);
+  };
   const usageById = new Map<string, Usage>(
     s.db
       .query<Usage, []>("SELECT * FROM usage")
@@ -427,7 +445,7 @@ function enforce(s: Store) {
     const uExhausted = isExhausted(u);
     if (uExhausted)
       s.alert(u.id, "quota", "User traffic allowance exhausted.");
-    else s.resolveAlert(u.id, "quota");
+    else resolveIfOpen(u.id, "quota");
     const allowed =
       !u.deleted &&
       u.enabled &&
@@ -443,14 +461,14 @@ function enforce(s: Store) {
         "stale",
         "Traffic observations are stale; authentication uses last known usage.",
       );
-    else s.resolveAlert(u.id, "stale");
+    else resolveIfOpen(u.id, "stale");
   }
   for (const h of hostsById.values()) {
     if (isExhausted(h)) {
       s.alert(h.id, "quota", "VPS traffic allowance exhausted.");
       for (const n of nodes.filter((n) => n.hostId === h.id))
         queueKick(s, n.hostId, n.id, Object.keys(n.online || {}));
-    } else s.resolveAlert(h.id, "quota");
+    } else resolveIfOpen(h.id, "quota");
     if (
       !h.deleting &&
       !!h.fingerprint &&
@@ -462,7 +480,7 @@ function enforce(s: Store) {
         "stale",
         "Traffic observations are stale; authentication uses last known usage.",
       );
-    else s.resolveAlert(h.id, "stale");
+    else resolveIfOpen(h.id, "stale");
   }
 }
 const EXCLUDED_IFACE_PREFIXES = [
@@ -553,42 +571,7 @@ function readLocalBootId(): string {
 
 function discoverDefaultInterfaces(): Set<string> {
   const allIfaces = new Set<string>();
-  for (const family of ["-4", "-6"]) {
-    try {
-      const res = Bun.spawnSync(["ip", "-j", family, "route", "show", "default"], {
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (res.exitCode === 0) {
-        const routes = JSON.parse(res.stdout.toString());
-        if (Array.isArray(routes)) {
-          for (const r of routes) {
-            if (typeof r?.dev === "string" && r.dev) allIfaces.add(r.dev);
-          }
-        }
-      }
-    } catch {}
-  }
-  if (allIfaces.size) return allIfaces;
-
-  // Fallback 1: plain text `ip route show default` (older iproute2 / BusyBox without -j)
-  for (const family of ["-4", "-6"]) {
-    try {
-      const res = Bun.spawnSync(["ip", family, "route", "show", "default"], {
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (res.exitCode === 0) {
-        for (const line of res.stdout.toString().split("\n")) {
-          const m = line.match(/\bdev\s+(\S+)/);
-          if (m?.[1]) allIfaces.add(m[1]);
-        }
-      }
-    } catch {}
-  }
-  if (allIfaces.size) return allIfaces;
-
-  // Fallback 2: Linux procfs routing tables (no external `ip` binary required)
+  // Linux procfs routing tables (0 subprocess forks)
   try {
     const lines = readFileSync("/proc/net/route", "utf8").split("\n").slice(1);
     for (const line of lines) {
@@ -617,6 +600,40 @@ function discoverDefaultInterfaces(): Set<string> {
       }
     }
   } catch {}
+  if (allIfaces.size) return allIfaces;
+
+  for (const family of ["-4", "-6"]) {
+    try {
+      const res = Bun.spawnSync(["ip", "-j", family, "route", "show", "default"], {
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (res.exitCode === 0) {
+        const routes = JSON.parse(res.stdout.toString());
+        if (Array.isArray(routes)) {
+          for (const r of routes) {
+            if (typeof r?.dev === "string" && r.dev) allIfaces.add(r.dev);
+          }
+        }
+      }
+    } catch {}
+  }
+  if (allIfaces.size) return allIfaces;
+
+  for (const family of ["-4", "-6"]) {
+    try {
+      const res = Bun.spawnSync(["ip", family, "route", "show", "default"], {
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (res.exitCode === 0) {
+        for (const line of res.stdout.toString().split("\n")) {
+          const m = line.match(/\bdev\s+(\S+)/);
+          if (m?.[1]) allIfaces.add(m[1]);
+        }
+      }
+    } catch {}
+  }
   return allIfaces;
 }
 
@@ -808,16 +825,30 @@ async function pool<T>(
     }),
   );
 }
+const COLLECT_INTERVAL_MS = 60_000;
+const PROBE_INTERVAL_MS = 300_000;
+const ENFORCE_INTERVAL_MS = 10_000;
+const REFRESH_INTERVAL_MS = 5_000;
+
 if (import.meta.main) {
   const s = storage(await loadWorkerConfig()),
-    owner = crypto.randomUUID();
+    owner = crypto.randomUUID(),
+    sshPool = new SshPool();
   let stopping = false,
-    collecting = false,
-    probing = false,
     kicking = false,
-    lastCollect = 0,
-    lastProbe = 0,
-    lastRetention = 0;
+    needsEnforce = true,
+    lastControlPlane = 0,
+    lastEnforce = 0,
+    lastRefresh = 0,
+    lastRetention = 0,
+    lastPrune = 0;
+  const hostNextAt = new Map<string, number>(),
+    inFlightHosts = new Set<string>(),
+    nodeNextAt = new Map<string, number>(),
+    inFlightNodes = new Set<string>();
+  let cachedHosts: Entity[] = [],
+    cachedNodes: Entity[] = [],
+    lastCatalog = 0;
   const stop = () => {
     stopping = true;
   };
@@ -826,35 +857,109 @@ if (import.meta.main) {
   const hb = setInterval(() => beat(s, "monitor"), 10000);
   beat(s, "monitor");
   while (!stopping) {
-    refreshPeriods(s);
-    enforce(s);
+    const now = Date.now();
+    if (now - lastRefresh >= REFRESH_INTERVAL_MS) {
+      lastRefresh = now;
+      if (refreshPeriods(s)) needsEnforce = true;
+    }
+    if (needsEnforce || now - lastEnforce >= ENFORCE_INTERVAL_MS) {
+      enforce(s);
+      needsEnforce = false;
+      lastEnforce = now;
+    }
+    if (lastCatalog === 0 || now - lastCatalog >= ENFORCE_INTERVAL_MS) {
+      lastCatalog = now;
+      cachedHosts = s.list("host").filter((h) => h.fingerprint && !h.deleting);
+      const activeHostIds = new Set(cachedHosts.map((h) => h.id));
+      for (const id of hostNextAt.keys()) {
+        if (!activeHostIds.has(id)) hostNextAt.delete(id);
+      }
+      const newHosts = cachedHosts.filter((h) => !hostNextAt.has(h.id));
+      newHosts.forEach((h, idx) => {
+        hostNextAt.set(
+          h.id,
+          now +
+            Math.floor(
+              (idx * COLLECT_INTERVAL_MS) / Math.max(1, newHosts.length),
+            ),
+        );
+      });
+
+      cachedNodes = s
+        .list("node")
+        .filter((n) => n.status === "ready" && nodeAllowed(s, n));
+      const activeNodeIds = new Set(cachedNodes.map((n) => n.id));
+      for (const id of nodeNextAt.keys()) {
+        if (!activeNodeIds.has(id)) nodeNextAt.delete(id);
+      }
+      const newNodes = cachedNodes.filter((n) => !nodeNextAt.has(n.id));
+      if (newNodes.length) {
+        const step = Math.floor(PROBE_INTERVAL_MS / newNodes.length);
+        const offset = Math.min(15_000, Math.floor(step / 2));
+        newNodes.forEach((n, idx) => {
+          nodeNextAt.set(n.id, now + offset + idx * step);
+        });
+      }
+    }
     if (!kicking) {
       kicking = true;
       void urgent(s, owner).finally(() => {
         kicking = false;
       });
     }
-    if (Date.now() - lastCollect >= 60000 && !collecting) {
-      lastCollect = Date.now();
-      collecting = true;
+    if (now - lastControlPlane >= COLLECT_INTERVAL_MS) {
+      lastControlPlane = now;
       try {
         collectControlPlane(s);
       } catch {}
-      void pool(
-        s.list("host").filter((h) => h.fingerprint && !h.deleting),
-        5,
-        (h) => collectHost(s, h),
-      ).finally(() => {
-        collecting = false;
-      });
     }
-    if (Date.now() - lastProbe >= 300000 && !probing) {
-      lastProbe = Date.now();
-      probing = true;
-      void pool(
-        s.list("node").filter((n) => n.status === "ready" && nodeAllowed(s, n)),
-        3,
-        async (n) => {
+
+    const maxHostConc = Math.max(
+      1,
+      Math.min(2, Math.ceil(cachedHosts.length / 15)),
+    );
+    if (inFlightHosts.size < maxHostConc) {
+      const dueHosts = cachedHosts
+        .filter(
+          (h) => !inFlightHosts.has(h.id) && (hostNextAt.get(h.id) ?? 0) <= now,
+        )
+        .sort(
+          (a, b) =>
+            (hostNextAt.get(a.id) ?? 0) - (hostNextAt.get(b.id) ?? 0),
+        );
+      for (const h of dueHosts) {
+        if (inFlightHosts.size >= maxHostConc) break;
+        inFlightHosts.add(h.id);
+        const startedAt = Date.now();
+        void collectHost(s, h, undefined, sshPool).finally(() => {
+          inFlightHosts.delete(h.id);
+          hostNextAt.set(
+            h.id,
+            Math.max(startedAt + COLLECT_INTERVAL_MS, Date.now() + 5_000),
+          );
+          needsEnforce = true;
+        });
+      }
+    }
+
+    const maxProbeConc = Math.max(
+      1,
+      Math.min(2, Math.ceil(cachedNodes.length / 30)),
+    );
+    if (inFlightNodes.size < maxProbeConc) {
+      const dueNodes = cachedNodes
+        .filter(
+          (n) => !inFlightNodes.has(n.id) && (nodeNextAt.get(n.id) ?? 0) <= now,
+        )
+        .sort(
+          (a, b) =>
+            (nodeNextAt.get(a.id) ?? 0) - (nodeNextAt.get(b.id) ?? 0),
+        );
+      for (const n of dueNodes) {
+        if (inFlightNodes.size >= maxProbeConc) break;
+        inFlightNodes.add(n.id);
+        const startedAt = Date.now();
+        void (async () => {
           try {
             await probeNode(s, n);
             s.resolveAlert(n.id, "probe");
@@ -877,18 +982,29 @@ if (import.meta.main) {
                 n.id,
               );
           }
-        },
-      ).finally(() => {
-        probing = false;
-      });
+        })().finally(() => {
+          inFlightNodes.delete(n.id);
+          nodeNextAt.set(
+            n.id,
+            Math.max(startedAt + PROBE_INTERVAL_MS, Date.now() + 15_000),
+          );
+        });
+      }
     }
-    if (Date.now() - lastRetention > 3600000) {
+
+    if (now - lastPrune >= 60_000) {
+      sshPool.prune(300_000);
+      lastPrune = now;
+    }
+    if (now - lastRetention > 3_600_000) {
       retention(s);
-      lastRetention = Date.now();
+      lastRetention = now;
     }
     await Bun.sleep(1000);
   }
-  while (collecting || probing || kicking) await Bun.sleep(100);
+  while (inFlightHosts.size > 0 || inFlightNodes.size > 0 || kicking)
+    await Bun.sleep(100);
+  sshPool.closeAll();
   clearInterval(hb);
   s.db.close();
 }

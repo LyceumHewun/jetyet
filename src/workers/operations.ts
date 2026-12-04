@@ -473,7 +473,7 @@ if (import.meta.main) {
   while (!stopping) {
     const t = claim(s, false, owner);
     if (!t) {
-      await Bun.sleep(1000);
+      await Bun.sleep(1500);
       continue;
     }
     active = t;
