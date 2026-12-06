@@ -565,19 +565,27 @@ async function urgent(s: Store, owner: string) {
             n.status === "ready" &&
             nodeProtocol(n) === "vless-reality"
           ) {
+            const host = s.get(n.hostId);
+            const serviceEnabled = Boolean(
+              host && !host.deleted && !host.deleting && host.enabled && n.enabled,
+            );
+            const effectiveStop = p.stop === true || !serviceEnabled;
+            const effectiveRestart = !effectiveStop && p.restart === true;
             await syncXrayUsers(s, n, {
-              restart: p.restart === true,
-              stop: p.stop === true,
+              restart: effectiveRestart,
+              stop: effectiveStop,
             });
             const latest = s.get(n.id);
             if (latest && !latest.deleted) {
-              const activeClients = p.stop ? [] : eligibleVlessClients(s, latest);
+              const activeClients = effectiveStop
+                ? []
+                : eligibleVlessClients(s, latest);
               s.put(
                 "node",
                 {
                   ...strip(latest),
                   xrayUsersActive: activeClients.length > 0,
-                  ...(p.restart || p.stop ? { online: {} } : {}),
+                  ...(effectiveRestart || effectiveStop ? { online: {} } : {}),
                 },
                 undefined,
                 n.id,
@@ -699,8 +707,13 @@ function enforce(s: Store) {
             !n.deleting &&
             (Object.keys(n.online || {}).length > 0 ||
               n.xrayUsersActive !== false)
-          )
-            queueXraySync(s, n.hostId, n.id, { restart: true });
+          ) {
+            const serviceEnabled = Boolean(h.enabled && n.enabled);
+            queueXraySync(s, n.hostId, n.id, {
+              restart: serviceEnabled,
+              stop: !serviceEnabled,
+            });
+          }
         } else {
           queueKick(s, n.hostId, n.id, Object.keys(n.online || {}));
         }

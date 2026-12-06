@@ -345,11 +345,11 @@ for host in candidates:
     try:
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.set_alpn_protocols(['h2', 'http/1.1'])
+        ctx.set_alpn_protocols(['h2'])
         t0 = time.monotonic()
         with socket.create_connection((host, 443), timeout=5) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                if ssock.version() != 'TLSv1.3':
+                if ssock.version() != 'TLSv1.3' or ssock.selected_alpn_protocol() != 'h2':
                     continue
                 elapsed = (time.monotonic() - t0) * 1000.0
                 if best_ms is None or elapsed < best_ms:
@@ -379,19 +379,20 @@ with open('/etc/jetyet/xray/manifest.json.next', 'w') as f:
 os.replace('/etc/jetyet/xray/manifest.json.next', '/etc/jetyet/xray/manifest.json')
 PY
 case "$(uname -m)" in x86_64) arch=64;; aarch64|arm64) arch=arm64-v8a;; *) echo 'Supported architectures: amd64, arm64' >&2; exit 1;; esac
+staged_bin=/usr/local/bin/xray
+bin_replaced=0
 if ! test -x /usr/local/bin/xray || ! /usr/local/bin/xray version | grep -Fwq ${quote(verNumber)}; then
   tmp_dir=$(mktemp -d /tmp/jetyet-xray.XXXXXX)
-  trap 'rm -rf "$tmp_dir"' EXIT
+  trap 'rm -rf "$tmp_dir" /usr/local/bin/xray.next /etc/jetyet/xray/config.json.next' EXIT
   curl -fLsS --retry 2 --max-time 180 ${quote(`https://github.com/XTLS/Xray-core/releases/download/${version}/Xray-linux-`)}"$arch.zip" -o "$tmp_dir/xray.zip"
   unzip -oq "$tmp_dir/xray.zip" xray -d "$tmp_dir"
   chmod 755 "$tmp_dir/xray"
   "$tmp_dir/xray" version | grep -Fw ${quote(verNumber)} >/dev/null
-  if test -f /usr/local/bin/xray; then cp /usr/local/bin/xray /usr/local/bin/xray.previous; fi
-  mv "$tmp_dir/xray" /usr/local/bin/xray
+  mv "$tmp_dir/xray" /usr/local/bin/xray.next
   rm -rf "$tmp_dir"
-  trap - EXIT
+  staged_bin=/usr/local/bin/xray.next
+  bin_replaced=1
 fi
-if test -f /etc/jetyet/xray/config.json; then cp /etc/jetyet/xray/config.json /etc/jetyet/xray/config.previous.json; fi
 python3 - "$selected_target" <<'PY'
 import base64, hashlib, json, os, sys
 target = sys.argv[1]
@@ -405,15 +406,42 @@ for ib in cfg.get('inbounds', []):
 with open('/etc/jetyet/xray/config.json.next', 'w') as f:
     json.dump(cfg, f, indent=2)
 os.chmod('/etc/jetyet/xray/config.json.next', 0o600)
-os.replace('/etc/jetyet/xray/config.json.next', '/etc/jetyet/xray/config.json')
 PY
+"$staged_bin" run -test -config /etc/jetyet/xray/config.json.next >/dev/null
+had_prev_bin=0
+had_prev_cfg=0
+if test "$bin_replaced" = 1; then
+  if test -f /usr/local/bin/xray; then
+    cp /usr/local/bin/xray /usr/local/bin/xray.previous
+    had_prev_bin=1
+  fi
+  mv /usr/local/bin/xray.next /usr/local/bin/xray
+fi
+if test -f /etc/jetyet/xray/config.json; then
+  cp /etc/jetyet/xray/config.json /etc/jetyet/xray/config.previous.json
+  chmod 600 /etc/jetyet/xray/config.previous.json
+  had_prev_cfg=1
+fi
+mv /etc/jetyet/xray/config.json.next /etc/jetyet/xray/config.json
+trap - EXIT
 printf %s ${quote(Buffer.from(unit).toString("base64"))} | base64 -d > /etc/systemd/system/${XRAY_SERVICE}
 ${options.tuning ? adaptiveTcpTuningScript : ""}
 systemctl daemon-reload
 systemctl enable ${XRAY_SERVICE} >/dev/null
-systemctl restart ${XRAY_SERVICE}
-sleep 2
-systemctl is-active --quiet ${XRAY_SERVICE}
+if ! systemctl restart ${XRAY_SERVICE} || ! (sleep 2 && systemctl is-active --quiet ${XRAY_SERVICE}); then
+  echo 'Xray startup verification failed; rolling back previous version if present' >&2
+  if test "$had_prev_bin" = 1 && test -f /usr/local/bin/xray.previous; then
+    mv /usr/local/bin/xray.previous /usr/local/bin/xray
+  fi
+  if test "$had_prev_cfg" = 1 && test -f /etc/jetyet/xray/config.previous.json; then
+    mv /etc/jetyet/xray/config.previous.json /etc/jetyet/xray/config.json
+    chmod 600 /etc/jetyet/xray/config.json
+  fi
+  if test "$had_prev_bin" = 1 || test "$had_prev_cfg" = 1; then
+    systemctl restart ${XRAY_SERVICE} || true
+  fi
+  exit 1
+fi
 python3 - "$selected_target" <<'PY'
 import copy, hashlib, json, os, sys
 target = sys.argv[1]
@@ -521,6 +549,18 @@ stop = ${opts.stop ? "True" : "False"}
 restart = ${opts.restart ? "True" : "False"}
 active = subprocess.run(['systemctl', 'is-active', '--quiet', '${XRAY_SERVICE}']).returncode == 0
 
+def list_live_emails():
+    r = subprocess.run(
+        ['/usr/local/bin/xray', 'api', 'lsu', '--server=127.0.0.1:${XRAY_API_PORT}', '-tag', '${XRAY_INBOUND_TAG}'],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if r.returncode != 0:
+        raise SystemExit(f'xray api lsu failed: {(r.stderr or r.stdout).strip()}')
+    data = json.loads(r.stdout) if r.stdout.strip() else {}
+    return {u.get('email') for u in (data.get('users') or []) if u.get('email')}
+
 def persist_config():
     vless_ib.setdefault('settings', {})['clients'] = desired
     tmp_cfg = cfg_path + '.next'
@@ -538,26 +578,44 @@ elif restart:
     subprocess.run(['systemctl', 'restart', '${XRAY_SERVICE}'], check=True)
 else:
     if active:
+        live_emails = list_live_emails()
+        changed_emails = {email for email, uid in old_map.items() if email in new_map and new_map[email] != uid}
+        to_remove = sorted((live_emails - set(new_map.keys())) | (live_emails & changed_emails))
+        to_add_emails = (set(new_map.keys()) - live_emails) | changed_emails
+        to_add = [c for c in desired if c['email'] in to_add_emails]
         if to_remove:
-            subprocess.run(
+            r = subprocess.run(
                 ['/usr/local/bin/xray', 'api', 'rmu', '--server=127.0.0.1:${XRAY_API_PORT}', '-tag', '${XRAY_INBOUND_TAG}', *to_remove],
-                check=True,
-                stdout=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
             )
+            if r.returncode != 0 or 'failed' in (r.stdout + r.stderr).lower():
+                raise SystemExit(f'xray api rmu failed: {(r.stderr or r.stdout).strip()}')
+            after_rmu = list_live_emails()
+            still_present = after_rmu & set(to_remove)
+            if still_present:
+                raise SystemExit(f'xray api rmu did not remove users: {sorted(still_present)}')
         if to_add:
-            payload = {'inbounds': [{'tag': '${XRAY_INBOUND_TAG}', 'protocol': 'vless', 'settings': {'clients': to_add}}]}
+            payload = {'inbounds': [{'tag': '${XRAY_INBOUND_TAG}', 'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': to_add}}]}
             fd, tmp_add = tempfile.mkstemp(prefix='jetyet-adu-', suffix='.json')
             try:
                 with os.fdopen(fd, 'w') as f:
                     json.dump(payload, f)
-                subprocess.run(
+                r = subprocess.run(
                     ['/usr/local/bin/xray', 'api', 'adu', '--server=127.0.0.1:${XRAY_API_PORT}', tmp_add],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
                 )
+                if r.returncode != 0 or 'failed' in (r.stdout + r.stderr).lower():
+                    raise SystemExit(f'xray api adu failed: {(r.stderr or r.stdout).strip()}')
             finally:
                 if os.path.exists(tmp_add):
                     os.unlink(tmp_add)
+        verified_live = list_live_emails()
+        if verified_live != set(new_map.keys()):
+            raise SystemExit(f'Live Xray user verification mismatch: expected {len(new_map)}, got {len(verified_live)}')
     persist_config()
 PY
 `;
@@ -611,7 +669,7 @@ try:
             emails = [c.get('email') for c in ib.get('settings', {}).get('clients', []) if c.get('email') and c.get('email') != '${XRAY_PROBE_EMAIL}']
     def query_online(uid):
         r = subprocess.run(
-            ['/usr/local/bin/xray', 'api', 'statsonline', '--server=127.0.0.1:${XRAY_API_PORT}', '-name', f'user>>>{uid}>>>online'],
+            ['/usr/local/bin/xray', 'api', 'statsonline', '--server=127.0.0.1:${XRAY_API_PORT}', '-email', uid],
             capture_output=True,
             text=True,
             timeout=5,

@@ -55,7 +55,7 @@ export function queueXraySync(
   });
   const pending = s.db
     .query(
-      "SELECT id FROM tasks WHERE host=? AND kind='xray-sync' AND state IN ('queued','running') AND payload=?",
+      "SELECT id FROM tasks WHERE host=? AND kind='xray-sync' AND state='queued' AND payload=?",
     )
     .get(hostId, payload);
   if (!pending)
