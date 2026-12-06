@@ -252,8 +252,47 @@ PY
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
       ) 2>"$xanmod_err_file"; then
         rm -f "$xanmod_err_file"
+        # Persist the full high-BDP + BBRv3/fq profile for the new XanMod kernel on boot,
+        # even if the current stock kernel lacked BBR or newer TCP sysctl knobs.
+        if x_ram=$(LC_ALL=C free -b | awk '/^Mem:/ { print $2 }') && [[ "$x_ram" =~ ^[1-9][0-9]*$ ]]; then
+          if (( x_ram >= 4294967296 )); then
+            x_max=67108864; x_rdef=524288; x_wdef=262144; x_bl=32768
+          elif (( x_ram >= 1073741824 )); then
+            x_max=33554432; x_rdef=262144; x_wdef=131072; x_bl=16384
+          else
+            x_max=16777216; x_rdef=131072; x_wdef=65536; x_bl=4096
+          fi
+          mkdir -p /etc/modules-load.d /etc/sysctl.d
+          printf 'tcp_bbr\n' > /etc/modules-load.d/90-jetyet-bbr.conf 2>/dev/null || true
+          cat > /etc/sysctl.d/95-jetyet-tcp.conf <<EOF
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = $x_max
+net.core.wmem_max = $x_max
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.optmem_max = 65536
+net.core.somaxconn = $x_bl
+net.core.netdev_max_backlog = $x_bl
+net.ipv4.tcp_max_syn_backlog = $x_bl
+net.ipv4.tcp_rmem = 4096 $x_rdef $x_max
+net.ipv4.tcp_wmem = 4096 $x_wdef $x_max
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+EOF
+        fi
         kernel_reboot_required=1
-        tuning_log "installed $xanmod_pkg (BBRv3); VPS reboot scheduled"
+        tuning_log "installed $xanmod_pkg (BBRv3); full boot sysctl profile persisted and VPS reboot scheduled"
         echo 'KERNEL_REBOOT_REQUIRED=1'
       else
         xanmod_err=$(tail -n 3 "$xanmod_err_file" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')
