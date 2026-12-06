@@ -13,10 +13,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
 import {
+  DEFAULT_REALITY_FINGERPRINT,
   MIN_ECH_VERSION,
   MIN_PINNED_TLS_VERSION,
   compareHysteriaVersion,
+  nodeProtocol,
 } from "../shared/tls";
+import { deriveVlessUuid } from "../server/crypto";
 import { hasEch, hasPinnedTls } from "../server/subscriptions";
 import type { Entity, Store } from "../server/db";
 
@@ -224,7 +227,119 @@ async function stopChild(child: ReturnType<typeof Bun.spawn>) {
     await child.exited;
   }
 }
+async function probeVlessNode(s: Store, n: Entity) {
+  const target = typeof n.realityTarget === "string" ? n.realityTarget : "";
+  const publicKey =
+    typeof n.realityPublicKey === "string" ? n.realityPublicKey : "";
+  const shortId = typeof n.realityShortId === "string" ? n.realityShortId : "";
+  if (!target || !publicKey || !shortId)
+    throw Error("VLESS REALITY settings are incomplete");
+  const fingerprint =
+    typeof n.fingerprint === "string" && n.fingerprint
+      ? n.fingerprint
+      : DEFAULT_REALITY_FINGERPRINT;
+  const located = s.config.xrayBinary.includes("/")
+    ? s.config.xrayBinary
+    : Bun.which(s.config.xrayBinary);
+  if (!located) throw Error("Management host Xray binary was not found");
+  const dir = await mkdtemp(join(tmpdir(), "jetyet-probe-"));
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const path = join(dir, "config.json");
+    let port = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      port = await freePort();
+      await writeFile(
+        path,
+        JSON.stringify({
+          log: { loglevel: "none" },
+          inbounds: [
+            {
+              tag: "socks-in",
+              listen: "127.0.0.1",
+              port,
+              protocol: "socks",
+              settings: { udp: false },
+            },
+          ],
+          outbounds: [
+            {
+              tag: "proxy",
+              protocol: "vless",
+              settings: {
+                vnext: [
+                  {
+                    address: n.address,
+                    port: n.port,
+                    users: [
+                      {
+                        id: deriveVlessUuid(s.secrets(n.id).probeToken),
+                        encryption: "none",
+                        flow: "xtls-rprx-vision",
+                      },
+                    ],
+                  },
+                ],
+              },
+              streamSettings: {
+                network: "tcp",
+                security: "reality",
+                realitySettings: {
+                  fingerprint,
+                  serverName: target,
+                  publicKey,
+                  shortId,
+                },
+              },
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+      child = Bun.spawn([located, "run", "-config", path], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await waitForPort(port, child);
+      if (child.exitCode === null) break;
+      await stopChild(child);
+      child = undefined;
+      if (attempt === 1) throw Error("Probe client exited");
+    }
+    let ok = false;
+    for (let i = 0; i < 5; i++) {
+      if (i > 0) await Bun.sleep(700);
+      if (!child || child.exitCode !== null) throw Error("Probe client exited");
+      const req = Bun.spawn(
+        [
+          "curl",
+          "--fail",
+          "--silent",
+          "--show-error",
+          "--max-time",
+          "8",
+          "--socks5-hostname",
+          "127.0.0.1:" + port,
+          "--noproxy",
+          "",
+          s.config.probeUrl,
+        ],
+        { stdout: "ignore", stderr: "ignore" },
+      );
+      if ((await req.exited) === 0) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) throw Error("Proxy HTTPS probe failed");
+  } finally {
+    if (child) await stopChild(child);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export async function probeNode(s: Store, n: Entity) {
+  if (nodeProtocol(n) === "vless-reality") return probeVlessNode(s, n);
   const pinned = hasPinnedTls(n);
   const ech = hasEch(n);
   const dir = await mkdtemp(join(tmpdir(), "jetyet-probe-"));

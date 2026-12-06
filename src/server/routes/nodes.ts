@@ -2,9 +2,15 @@ import { z } from "zod";
 import {
   deploymentRequestSchema,
   deploymentVersionSchema,
+  nodeProtocol,
   nodeSchema,
 } from "../../shared/schemas";
-import { digest, token } from "../crypto";
+import {
+  digest,
+  generateRealityKeyPair,
+  generateRealityShortId,
+  token,
+} from "../crypto";
 import { strip, type Entity } from "../db";
 import {
   deploymentScript,
@@ -53,7 +59,7 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
       JSON.parse(link.request),
     );
     c.header("X-Content-Type-Options", "nosniff");
-    return c.text(deploymentScript(s, n, version, false, options));
+    return c.text(deploymentScript(s, n, version, false, options, true));
   });
 
   app.post("/api/nodes", async (c) => {
@@ -62,18 +68,46 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
     if (h.deleting)
       throw Error("A host pending deletion cannot have new nodes");
     if (!h.fingerprint) throw Error("Confirm the SSH fingerprint first");
-    if (s.list("node").some((n) => n.hostId === h.id))
-      throw Error("Only one Hysteria 2 node is allowed per VPS");
+    if (
+      s
+        .list("node")
+        .some((n) => n.hostId === h.id && nodeProtocol(n) === data.protocol)
+    )
+      throw Error(
+        data.protocol === "vless-reality"
+          ? "Only one VLESS + REALITY + Vision node is allowed per VPS"
+          : "Only one Hysteria 2 node is allowed per VPS",
+      );
     if (s.list("node").some((n) => n.name === data.name))
       throw Error("Node display names must be unique");
     if (templateGroupNames(s).has(data.name))
       throw Error(
         "Node display name conflicts with a subscription template group name",
       );
+    const reality =
+      data.protocol === "vless-reality" ? generateRealityKeyPair() : null;
+    const shortId =
+      data.protocol === "vless-reality" ? generateRealityShortId() : null;
     const e = s.put(
       "node",
-      { ...data, status: "draft" },
-      { authSecret: token(), statsSecret: token(), probeToken: token() },
+      {
+        ...data,
+        ...(reality && shortId
+          ? { realityPublicKey: reality.publicKey, realityShortId: shortId }
+          : {}),
+        status: "draft",
+      },
+      {
+        authSecret: token(),
+        statsSecret: token(),
+        probeToken: token(),
+        ...(reality && shortId
+          ? {
+              realityPrivateKey: reality.privateKey,
+              realityShortId: shortId,
+            }
+          : {}),
+      },
     );
     s.event(e.id, "node.planned", {});
     return c.json(e, 201);
@@ -85,6 +119,8 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
     if (e.deleting) throw Error("A node pending deletion cannot be modified");
     if (data.hostId !== e.hostId)
       throw Error("A node cannot move to another VPS");
+    if (data.protocol !== nodeProtocol(e))
+      throw Error("A node protocol cannot be changed after creation");
     if (s.list("node").some((n) => n.id !== e.id && n.name === data.name))
       throw Error("Node display names must be unique");
     if (templateGroupNames(s).has(data.name))
@@ -112,6 +148,8 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
     let payload: Record<string, unknown> = { nodeId: n.id };
     if (kind === "deploy") {
       const request = deploymentRequestSchema.parse(raw);
+      if (request.protocol !== nodeProtocol(n))
+        throw Error("Deployment protocol does not match this node");
       validateDeploymentVersion(request.version, request);
       payload = { nodeId: n.id, expectedRevision, ...request };
     } else if (kind === "upgrade") {
@@ -120,6 +158,8 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
         ...current,
         ...(raw && typeof raw === "object" ? raw : {}),
       });
+      if (request.protocol !== nodeProtocol(n))
+        throw Error("Deployment protocol does not match this node");
       validateDeploymentVersion(request.version, request);
       payload = { nodeId: n.id, expectedRevision, ...request };
     } else if (kind === "reapply") {
@@ -139,6 +179,8 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
     if (n.deleting || h.deleting || !h.fingerprint)
       throw Error("A verified VPS is required for manual installation");
     const request = deploymentRequestSchema.parse(await c.req.json());
+    if (request.protocol !== nodeProtocol(n))
+      throw Error("Deployment protocol does not match this node");
     validateDeploymentVersion(request.version, request);
     const origin = new URL(s.config.origin);
     if (origin.protocol !== "https:")
@@ -173,10 +215,11 @@ curl -fsS "$1" -o "$file" && bash "$file"`.replaceAll("\n", "; ");
 
   app.get("/api/nodes/:id/drift", (c) => {
     const n = entity(c.req.param("id"), "node");
+    const proto = nodeProtocol(n);
     return c.json({
-      desired: redactedConfig(serverConfig(s, n)),
+      desired: redactedConfig(serverConfig(s, n), proto),
       observed: s.secrets(n.id).observedConfig
-        ? redactedConfig(s.secrets(n.id).observedConfig)
+        ? redactedConfig(s.secrets(n.id).observedConfig, proto)
         : null,
       restartRequired: true,
     });

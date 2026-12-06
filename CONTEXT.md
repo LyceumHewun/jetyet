@@ -29,13 +29,16 @@ An optional deployment setting that uses the target **VPS** resources to choose 
 The **Administrator**'s choice of Brutal or BBR for a **Node**, with Brutal selected by default.
 
 **Node TLS Security**:
-Per-node TLS hardening combining a forced SNI on the locally generated self-signed certificate with client certificate pinning (`pinSHA256`), enabled by default for new deployments while keeping existing legacy deployments compatible. **ECH (Encrypted Client Hello)** is an independent per-node option that hides the inner SNI behind an outer public decoy name.
+Per-node Hysteria 2 TLS hardening combining a forced SNI on the locally generated self-signed certificate with client certificate pinning (`pinSHA256`), enabled by default for new deployments while keeping existing legacy deployments compatible. **ECH (Encrypted Client Hello)** is an independent per-node option that hides the inner SNI behind an outer public decoy name.
+
+**REALITY Settings**:
+Per-node configuration for a **VLESS + REALITY + Vision** **Node**, comprising its camouflage target domain, control-plane-managed X25519 key pair and short ID, and client uTLS fingerprint.
 
 **Subscription**:
 A managed source of VPN client configurations published in supported output formats.
 
 **Shadowrocket Subscription**:
-A subscription format that serves a Base64-encoded list of authorized Hysteria 2 node URIs, one URI per line before encoding.
+A subscription format that serves a Base64-encoded list of authorized node URIs (`hysteria2://` and `vless://`), one URI per line before encoding.
 
 **Subscription QR Code**:
 A scannable representation of the original HTTPS subscription URL for the selected output format.
@@ -107,8 +110,8 @@ The proportion of expected reachability observations actually performed during a
 - Resolved alerts and detailed operation execution logs are retained for 90 days; unresolved alerts remain until resolved.
 - Summaries of significant management operations are retained indefinitely.
 - Each **Subscription User** uses VPN credentials isolated from other users.
-- Each **Subscription User** has one platform-generated random VPN authentication token shared across that user's authorized nodes; node authorization is checked independently for each connection.
-- Rotating that token changes authentication decisions across all nodes without per-node credential provisioning; existing sessions still require remote disconnection.
+- Each **Subscription User** has one platform-generated random VPN authentication token shared across that user's authorized nodes (used directly for **Hysteria 2** and one-way derived into a deterministic UUID for **VLESS + REALITY + Vision**); node authorization is checked independently for each connection.
+- Rotating that token updates credentials across all protocols: **Hysteria 2** authentication reflects the change immediately without per-node provisioning (existing sessions still require remote disconnection), while **VLESS + REALITY + Vision** nodes synchronize the updated user list over SSH.
 - Subscription-link tokens and VPN authentication tokens are independently generated credentials and can be rotated separately; VPN credentials alone do not grant subscription retrieval access.
 - The management interface displays each user's observed online client-instance counts per node; these are not deduplicated physical-device counts across nodes.
 - The platform imposes no device-count or simultaneous-connection limits.
@@ -150,9 +153,10 @@ The proportion of expected reachability observations actually performed during a
 - Saving a management change records the desired configuration; it does not imply that every VPS has applied it.
 - Changes awaiting an unreachable VPS are shown as pending synchronization, with per-VPS results and failure reasons.
 - When connectivity returns, the platform resumes pending remote configuration and connection-revocation operations.
-- User permissions and credentials are checked by the platform at connection authentication, without restarting nodes; revoking existing sessions additionally requires a successful remote disconnection operation.
-- Failed or pending remote disconnections remain visibly pending rather than being reported as completed revocation.
-- Authentication-backend outages reject new VPN connections without terminating existing connections; no local authentication fallback is provided.
+- For **Hysteria 2** nodes, user permissions and credentials are checked by the platform at connection authentication, without restarting nodes; revoking existing sessions additionally requires a successful remote disconnection operation.
+- For **VLESS + REALITY + Vision** nodes, the platform pushes authorized users to the node over SSH without restarting the service; single-user revocation removes the user to block new connections without interrupting other users' active sessions, while VPS-wide disablement or VPS allowance exhaustion restarts or stops the service to disconnect all sessions.
+- Failed or pending remote disconnections and user-list synchronizations remain visibly pending rather than being reported as completed revocation.
+- For **Hysteria 2** nodes, authentication-backend outages reject new VPN connections without terminating existing connections; no local authentication fallback is provided. For **VLESS + REALITY + Vision** nodes, new connections continue to be evaluated against the last synchronized local user list during control-plane outages.
 - SSH connectivity and authentication-backend availability are distinct: losing SSH alone does not prevent platform-authorized new connections when the authentication endpoint remains reachable.
 - When traffic data is stale after platform restart or monitoring-worker interruption, authentication uses the last known allowance state rather than rejecting all users solely because collection is stale.
 - The platform marks stale usage and records an alert; collection recovery reevaluates allowances, and additional overage may occur before then.
@@ -167,7 +171,7 @@ The proportion of expected reachability observations actually performed during a
 - Removing a VPS from platform management does not destroy the cloud host; cloud-provider host destruction is outside this operation's scope.
 - Administrators can disable a **VPS** without deleting it, stopping its VPN services and excluding its nodes from subscriptions while retaining SSH, monitoring, configuration, and history.
 - Re-enabling a VPS restores eligible services subject to VPS allowances, user allowances, explicit node suspension, and user node authorization.
-- The currently supported VPN protocol is **Hysteria 2** only; other protocols are not part of the current requirements.
+- The supported VPN protocols are **Hysteria 2** and **VLESS + REALITY + Vision**.
 - **mihomo** and **sing-box** are supported template types.
 - Each **VPS** and **Subscription User** independently selects its **Traffic Accounting Direction**.
 - Outbound (upload) means bytes sent by the VPS; inbound (download) means bytes received by the VPS.
@@ -175,16 +179,18 @@ The proportion of expected reachability observations actually performed during a
 - Exhausting a **VPS** allowance suspends all **Nodes** hosted on that VPS without affecting other VPS hosts.
 - Resetting an exhausted **VPS** allowance automatically removes its quota-based suspension; access remains subject to user allowances and other active restrictions.
 - VPN access requires both the **VPS** and **Subscription User** to have remaining allowances.
-- A **VPS** can host at most one **Node** per protocol; different ports do not permit multiple nodes using the same protocol on the same VPS.
-- Since Hysteria 2 is the only currently supported protocol, each VPS currently hosts at most one managed node.
+- A **VPS** can host at most one **Node** per protocol (at most one **Hysteria 2** node and one **VLESS + REALITY + Vision** node); different ports do not permit multiple nodes using the same protocol on the same VPS. A **Node**'s protocol is chosen at creation and cannot be changed afterward.
 - Each **Node** has its own VPN traffic statistics, attributed to the corresponding **Subscription Users**; its public-network traffic is also included in host-level VPS accounting.
 - Deployment supports either platform-operated SSH execution on a managed **VPS** or administrator execution of commands displayed by the platform.
 - A **Manual Installation Link** is valid for 15 minutes and can be reused within that period to retry installation with the same deployment options.
-- **Adaptive Performance Tuning** evaluates the target **VPS** during deployment in both the SSH and administrator-operated paths.
+- **Adaptive Performance Tuning** evaluates the target **VPS** during deployment in both the SSH and administrator-operated paths (tuning UDP socket buffers for **Hysteria 2** and high-BDP TCP BBR plus socket buffers for **VLESS + REALITY + Vision**). For **VLESS + REALITY + Vision**, administrators may additionally opt in to kernel optimization, which installs the **XanMod LTS** kernel (native **BBRv3**) on compatible x86_64 Debian/Ubuntu hosts and reboots the **VPS** after deployment verification.
 - **Adaptive Performance Tuning** can add swap on a low-memory **VPS** with sufficient disk space and no existing swap. It leaves existing swap unchanged.
 - Disabling **Adaptive Performance Tuning** skips tuning in future deployments. The host keeps its applied buffer settings and swap when tuning is disabled or the **Node** is deleted.
 - A **Node**'s congestion control mode determines the managed server settings and how the node is rendered in subscriptions. Brutal mode supplies default upload and download bandwidth hints of 1,000 Mbps each. BBR mode omits both hints.
-- A **Node**'s subscription reflects its last verified congestion control mode and last verified **Node TLS Security** and **ECH** state.
+- A **Hysteria 2** **Node**'s subscription reflects its last verified congestion control mode and last verified **Node TLS Security** and **ECH** state.
+- A **VLESS + REALITY + Vision** **Node**'s subscription reflects its last verified **REALITY Settings** (target domain, public key, short ID, and uTLS fingerprint).
+- When a **VLESS + REALITY + Vision** **Node** is deployed without an explicit target domain, deployment probes the platform's default TLS 1.3 + HTTP/2 candidate domains (`news.stanford.edu`, `www.washington.edu`, `developer.nvidia.com`) from the target **VPS** and selects the lowest-latency reachable one. Subsequent upgrades and reapplications retain the verified target domain unless explicitly changed.
+- For **VLESS + REALITY + Vision** nodes, the platform generates and stores the encrypted X25519 private key and short ID centrally and publishes only the public key and short ID to subscriptions.
 - New **Node** deployments enable forced SNI and `pinSHA256` certificate pinning by default, using a platform default SNI when left blank. Existing legacy nodes without verified TLS security remain compatible in verification-skipping mode until upgraded individually.
 - **ECH** is enabled independently per **Node** and requires a compatible Hysteria 2 version; its private key stays on the VPS while only the public ECH configuration is published to subscriptions.
 - Administrators do not manage Brutal bandwidth in the control panel. Clients may override the subscription defaults locally.
@@ -246,7 +252,7 @@ The proportion of expected reachability observations actually performed during a
 - **Personal Templates** are available only to their creators for editing, preview, and subscription output. They are separate from administrator-assigned templates.
 - A new **Personal Template** can only be created as an independent draft copied from a published template and inherits its **Subscription Template Type**. Later changes to the source do not affect the copy.
 - **Subscription Users** can save incomplete **Personal Template** drafts and publish them after a redacted preview and successful validation. A draft or failed publication leaves the last published version active.
-- **Subscription Portal** previews hide real credentials, links containing credentials, node names, addresses, ports, SNI values, certificate pins, and ECH configurations. Placeholder node data preserves group and routing relationships.
+- **Subscription Portal** previews hide real credentials, links containing credentials, node names, addresses, ports, SNI values, certificate pins, ECH configurations, and REALITY public keys and short IDs. Placeholder node data preserves group and routing relationships.
 - Selecting a template in the **Subscription Portal** changes the current preview and template-specific link. The default subscription link for each type uses the administrator-assigned default template of that type.
 - A **Subscription User**'s client-facing subscription title is `Jetyet · <sign-in username>` for every template.
 - Users obtain configurations through the corresponding subscription links; selecting a template does not alter node authorization or traffic allowances.

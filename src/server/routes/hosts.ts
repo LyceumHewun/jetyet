@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { hostSchema } from "../../shared/schemas";
+import { hostSchema, nodeProtocol } from "../../shared/schemas";
 import { exhausted, syncResetPolicy, usage } from "../accounting";
 import { strip } from "../db";
 import { scanKey } from "../ssh";
-import { enqueue, kickUser } from "../tasks";
+import { enqueue, kickUser, queueXraySync } from "../tasks";
 import type { Routes } from "./context";
 
 export function registerHostsRoutes({ app, s, entity, view }: Routes) {
@@ -47,10 +47,26 @@ export function registerHostsRoutes({ app, s, entity, view }: Routes) {
         );
         syncResetPolicy(s, old.id, old.quota.reset, data.quota.reset);
         if (old.enabled !== e.enabled) enqueue(s, e.id, "host-state");
-        for (const n of s.list("node").filter((n) => n.hostId === e.id))
-          if (exhausted(s, e) || !e.enabled)
-            for (const u of s.list("user"))
-              if (u.nodeIds.includes(n.id)) kickUser(s, u.id, [n.id]);
+        for (const n of s.list("node").filter((n) => n.hostId === e.id)) {
+          if (exhausted(s, e) || !e.enabled) {
+            if (nodeProtocol(n) === "vless-reality") {
+              if (n.status === "ready" && !n.deleting)
+                queueXraySync(s, e.id, n.id, {
+                  restart: e.enabled,
+                  stop: !e.enabled,
+                });
+            } else {
+              for (const u of s.list("user"))
+                if (u.nodeIds.includes(n.id)) kickUser(s, u.id, [n.id]);
+            }
+          } else if (
+            nodeProtocol(n) === "vless-reality" &&
+            n.status === "ready" &&
+            !n.deleting
+          ) {
+            queueXraySync(s, e.id, n.id);
+          }
+        }
         s.event(e.id, "host.updated", {});
       })
       .immediate();

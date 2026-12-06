@@ -12,7 +12,7 @@ export function storage(config: Config) {
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${DATABASE_BUSY_TIMEOUT_MS};
     CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '{}', deleted INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS entities_kind ON entities(kind,deleted);
-    CREATE UNIQUE INDEX IF NOT EXISTS one_node_per_host ON entities(json_extract(data,'$.hostId')) WHERE kind='node' AND deleted=0;
+    CREATE UNIQUE INDEX IF NOT EXISTS one_node_per_host_protocol ON entities(json_extract(data,'$.hostId'), COALESCE(json_extract(data,'$.protocol'), 'hysteria2')) WHERE kind='node' AND deleted=0;
     CREATE UNIQUE INDEX IF NOT EXISTS subscription_usernames ON entities(json_extract(data,'$.username')) WHERE kind='user' AND deleted=0;
     CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY REFERENCES entities(id), inbound INTEGER NOT NULL DEFAULT 0, outbound INTEGER NOT NULL DEFAULT 0, start INTEGER NOT NULL, next INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS counters (source TEXT PRIMARY KEY, epoch TEXT NOT NULL, inbound INTEGER NOT NULL, outbound INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -62,6 +62,14 @@ export function storage(config: Config) {
       db.exec(
         "ALTER TABLE samples ADD COLUMN traffic_available INTEGER NOT NULL DEFAULT 1",
       );
+    }
+    const oldIdx = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='one_node_per_host'",
+      )
+      .get();
+    if (oldIdx) {
+      db.exec("DROP INDEX IF EXISTS one_node_per_host");
     }
   }).immediate();
 

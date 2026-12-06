@@ -3,7 +3,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
-import type { TemplateFormat } from "../shared/schemas";
+import {
+  DEFAULT_REALITY_CANDIDATES,
+  DEFAULT_REALITY_FINGERPRINT,
+  nodeProtocol,
+  type TemplateFormat,
+} from "../shared/schemas";
+import { deriveVlessUuid } from "./crypto";
 import { HttpError } from "./errors";
 import { hasEch, hasPinnedTls, subscriptionNodes } from "./subscriptions";
 import type { Entity, Store } from "./db";
@@ -24,9 +30,9 @@ function isCredentialField(key: string) {
 }
 
 const previewTlsQueryField =
-  /^(?:sni|peer|servername|server[-_]?name|name[-_]?cert[-_]?verify|pinsha256|fingerprint|ech|ech[-_]?config|query[-_]?server[-_]?name)$/i;
+  /^(?:sni|peer|servername|server[-_]?name|name[-_]?cert[-_]?verify|pinsha256|fingerprint|ech|ech[-_]?config|query[-_]?server[-_]?name|pbk|sid|public[-_]?key|short[-_]?id)$/i;
 const previewTlsObjectField =
-  /^(?:pinsha256|fingerprint|(?:client_)?certificate(?:_(?:public_key_)?sha256)?)$/i;
+  /^(?:pinsha256|fingerprint|public[-_]?key|short[-_]?id|(?:client_)?certificate(?:_(?:public_key_)?sha256)?)$/i;
 
 function redactQueryCredentials(value: string, includeTls = false) {
   return value.replace(
@@ -137,6 +143,12 @@ function redactPreview(text: string, literalNames: Map<string, string>) {
       )
         proxy["ech-opts"]["query-server-name"] = host;
     }
+    if (proxy["reality-opts"] && typeof proxy["reality-opts"] === "object") {
+      if ("public-key" in proxy["reality-opts"] && proxy["reality-opts"]["public-key"])
+        proxy["reality-opts"]["public-key"] = "REDACTED";
+      if ("short-id" in proxy["reality-opts"] && proxy["reality-opts"]["short-id"])
+        proxy["reality-opts"]["short-id"] = "REDACTED";
+    }
     if (proxy["realm-opts"] && typeof proxy["realm-opts"] === "object") {
       if (proxy["realm-opts"].sni) proxy["realm-opts"].sni = host;
       if (proxy["realm-opts"]["name-cert-verify"])
@@ -231,6 +243,10 @@ function redactSingBoxTls(tls: unknown, placeholderHost: string) {
   if (obj.ech && typeof obj.ech === "object" && !Array.isArray(obj.ech)) {
     if (obj.ech.config) obj.ech.config = ["REDACTED"];
     if (obj.ech.query_server_name) obj.ech.query_server_name = placeholderHost;
+  }
+  if (obj.reality && typeof obj.reality === "object" && !Array.isArray(obj.reality)) {
+    if (obj.reality.public_key) obj.reality.public_key = "REDACTED";
+    if (obj.reality.short_id) obj.reality.short_id = "REDACTED";
   }
 }
 
@@ -387,6 +403,10 @@ function proxies(
     throw Error("Authorized nodes have duplicate display names");
   const literalNames = new Map<string, string>();
   const vpnToken = mode === "live" ? s.secrets(u.id).vpnToken : "REDACTED";
+  const vlessUuid =
+    mode === "live"
+      ? deriveVlessUuid(vpnToken)
+      : "00000000-0000-0000-0000-000000000000";
   const rows = nodes.map((n, i) => {
     let name = n.name;
     const simulated = isPortalPreview(mode);
@@ -397,9 +417,66 @@ function proxies(
         literalNames.set(n.name, name);
       }
     }
+    const server = simulated ? `node-${i + 1}.invalid` : n.address;
+    if (nodeProtocol(n) === "vless-reality") {
+      const target =
+        typeof n.realityTarget === "string" && n.realityTarget
+          ? n.realityTarget
+          : DEFAULT_REALITY_CANDIDATES[0];
+      const fp =
+        typeof n.fingerprint === "string" && n.fingerprint
+          ? n.fingerprint
+          : DEFAULT_REALITY_FINGERPRINT;
+      const publicKey =
+        typeof n.realityPublicKey === "string" ? n.realityPublicKey : "";
+      const shortId =
+        typeof n.realityShortId === "string" ? n.realityShortId : "";
+      if (format === "sing-box") {
+        return {
+          name,
+          tag: name,
+          type: "vless",
+          server,
+          server_port: simulated ? 443 : n.port,
+          uuid: vlessUuid,
+          flow: "xtls-rprx-vision",
+          packet_encoding: "xudp",
+          tls: {
+            enabled: true,
+            server_name: simulated ? server : target,
+            utls: {
+              enabled: true,
+              fingerprint: fp,
+            },
+            reality: {
+              enabled: true,
+              public_key: simulated ? "REDACTED" : publicKey,
+              short_id: simulated ? "REDACTED" : shortId,
+            },
+          },
+        };
+      }
+      return {
+        name,
+        type: "vless",
+        server,
+        port: simulated ? 443 : n.port,
+        uuid: vlessUuid,
+        network: "tcp",
+        tls: true,
+        udp: true,
+        flow: "xtls-rprx-vision",
+        "packet-encoding": "xudp",
+        servername: simulated ? server : target,
+        "client-fingerprint": fp,
+        "reality-opts": {
+          "public-key": simulated ? "REDACTED" : publicKey,
+          "short-id": simulated ? "REDACTED" : shortId,
+        },
+      };
+    }
     const pinned = hasPinnedTls(n);
     const ech = hasEch(n);
-    const server = simulated ? `node-${i + 1}.invalid` : n.address;
     if (format === "sing-box") {
       const tls = pinned
         ? {

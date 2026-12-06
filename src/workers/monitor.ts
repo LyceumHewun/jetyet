@@ -22,13 +22,24 @@ import {
   serverConfig,
 } from "../server/deployment";
 import { execute, SshPool, statsApi, statsBatch, withHost } from "../server/ssh";
+import { nodeProtocol } from "../shared/schemas";
 import {
   beat,
   claim,
   finish,
   queueKick,
+  queueXraySync,
   type Task,
 } from "../server/tasks";
+import {
+  XRAY_INBOUND_TAG,
+  XRAY_SERVICE,
+  eligibleVlessClients,
+  syncXrayUsers,
+  vlessUsersHash,
+  xrayBaseConfigHash,
+  xrayStatsBatch,
+} from "../server/xray";
 import { probeNode } from "./probe";
 
 const hostScript = `set -euo pipefail
@@ -91,6 +102,34 @@ try:
    parsed=parse_ech_keys_file('/etc/jetyet/ech.pem')
    if parsed: out['echConfig']=parsed['echConfig']
   out['serviceEpoch']=inv_id
+ xsv=subprocess.run(['systemctl','show','--property=ActiveState','--property=InvocationID','${XRAY_SERVICE}'],capture_output=True,text=True).stdout.splitlines()
+ xprops=dict(line.split('=',1) for line in xsv if '=' in line)
+ xout={'service':xprops.get('ActiveState','').strip()=='active','serviceEpoch':xprops.get('InvocationID','').strip()}
+ if os.path.exists('/etc/jetyet/xray/manifest.json'):
+  xout['manifest']=json.loads(read('/etc/jetyet/xray/manifest.json'))
+  if os.path.exists('/etc/jetyet/xray/config.json'):
+   xraw=read('/etc/jetyet/xray/config.json')
+   xout['config']=xraw
+   try:
+    import copy
+    xcfg=json.loads(xraw)
+    xbase=copy.deepcopy(xcfg)
+    xclients=[]
+    for ib in xbase.get('inbounds',[]):
+     if ib.get('tag')=='${XRAY_INBOUND_TAG}':
+      xclients=ib.get('settings',{}).get('clients',[])
+      ib.setdefault('settings',{})['clients']=[]
+    xout['baseConfigHash']=hashlib.sha256(json.dumps(xbase,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+    xsorted=sorted([{'id':c.get('id',''),'flow':c.get('flow',''),'email':c.get('email','')} for c in xclients],key=lambda x:x['email'])
+    xout['usersHash']=hashlib.sha256(json.dumps(xsorted,separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+   except Exception:
+    xout['baseConfigHash']=None
+    xout['usersHash']=None
+  else:
+   xout['baseConfigHash']=None
+   xout['usersHash']=None
+   xout['config']=''
+ out['xray']=xout
 except BlockingIOError:
  out['operationLockBusy']=True
 finally:
@@ -109,14 +148,16 @@ export async function collectHost(
   sshPool?: SshPool,
 ) {
   const at = Date.now(),
-    n = s
+    hostNodes = s
       .list("node")
-      .find((n) => n.hostId === h.id && !n.deleting && n.status !== "draft");
+      .filter((n) => n.hostId === h.id && !n.deleting && n.status !== "draft");
   try {
-    const initialRevision = n ? nodeVerifiedRevision(s, n, h) : null;
+    const initialRevisions = new Map(
+      hostNodes.map((n) => [n.id, nodeVerifiedRevision(s, n, h)]),
+    );
     const activeOpBefore = !!s.db
       .query<{ id: string }, [string]>(
-        "SELECT id FROM tasks WHERE host=? AND kind!='kick' AND state='running' LIMIT 1",
+        "SELECT id FROM tasks WHERE host=? AND kind NOT IN ('kick','xray-sync') AND state='running' LIMIT 1",
       )
       .get(h.id);
     const runCollection = async (
@@ -172,22 +213,166 @@ export async function collectHost(
         .immediate();
       s.resolveAlert(h.id, "unreachable");
       s.resolveAlert(h.id, "stale");
-      if (n && data.operationLockBusy !== true) {
-        const current = s.get(n.id);
+      if (hostNodes.length > 0 && data.operationLockBusy !== true) {
         const latestHost = s.get(h.id);
         const activeOpAfter = !!s.db
           .query<{ id: string }, [string]>(
-            "SELECT id FROM tasks WHERE host=? AND kind!='kick' AND state='running' LIMIT 1",
+            "SELECT id FROM tasks WHERE host=? AND kind NOT IN ('kick','xray-sync') AND state='running' LIMIT 1",
           )
           .get(h.id);
-        const revisionChanged =
-          !current ||
-          current.deleted ||
-          current.deleting ||
-          !latestHost ||
-          latestHost.deleted ||
-          nodeVerifiedRevision(s, current, latestHost) !== initialRevision;
-        if (current && !current.deleted && !current.deleting) {
+        for (const n of hostNodes) {
+          const current = s.get(n.id);
+          if (!current || current.deleted || current.deleting) continue;
+          const revisionChanged =
+            !latestHost ||
+            latestHost.deleted ||
+            nodeVerifiedRevision(s, current, latestHost) !==
+              initialRevisions.get(n.id);
+          if (nodeProtocol(current) === "vless-reality") {
+            const xdata = data.xray ?? {};
+            const xservice = xdata.service === true;
+            if (!activeOpBefore && !activeOpAfter && !revisionChanged) {
+              const incompleteInstall = xdata.manifest?.phase !== "ready";
+              const target =
+                typeof current.realityTarget === "string"
+                  ? current.realityTarget
+                  : "";
+              const expectedHash = target
+                ? xrayBaseConfigHash(s, current, target)
+                : "";
+              const drift =
+                incompleteInstall ||
+                !expectedHash ||
+                xdata.baseConfigHash !== expectedHash ||
+                xdata.manifest?.nodeId !== current.id ||
+                xdata.manifest?.port !== current.port ||
+                xdata.manifest?.realityTarget !== target;
+              if (drift)
+                s.alert(
+                  current.id,
+                  "drift",
+                  incompleteInstall
+                    ? "Remote deployment is incomplete and differs from the platform configuration."
+                    : "Remote configuration differs from the platform configuration.",
+                );
+              else s.resolveAlert(current.id, "drift");
+              const prevSecrets = s.secrets(current.id);
+              const nextObserved =
+                typeof xdata.config === "string" ? xdata.config : "";
+              s.put(
+                "node",
+                {
+                  ...strip(current),
+                  service: xservice,
+                  drift,
+                  lastSeen: at,
+                  ...(xservice ? {} : { online: {} }),
+                },
+                nextObserved !== (prevSecrets.observedConfig ?? "")
+                  ? { ...prevSecrets, observedConfig: nextObserved }
+                  : undefined,
+                current.id,
+              );
+              const desiredClients = eligibleVlessClients(s, current);
+              const desiredUsersHash = vlessUsersHash(desiredClients);
+              if (
+                !drift &&
+                typeof xdata.usersHash === "string" &&
+                xdata.usersHash !== desiredUsersHash
+              ) {
+                queueXraySync(s, h.id, current.id);
+              }
+            } else {
+              s.put(
+                "node",
+                {
+                  ...strip(current),
+                  service: xservice,
+                  lastSeen: at,
+                  ...(xservice ? {} : { online: {} }),
+                },
+                undefined,
+                current.id,
+              );
+            }
+            if (
+              xservice &&
+              typeof xdata.serviceEpoch === "string" &&
+              xdata.serviceEpoch.length > 0
+            ) {
+              try {
+                const { traffic, online } = await xrayStatsBatch(
+                  s,
+                  current,
+                  sshClient,
+                );
+                s.db
+                  .transaction(() => {
+                    const totals = Object.values(traffic).reduce(
+                      (v, c) => ({
+                        inbound: v.inbound + c.tx,
+                        outbound: v.outbound + c.rx,
+                      }),
+                      { inbound: 0, outbound: 0 },
+                    );
+                    const total = nodeDelta(
+                      s,
+                      current.id,
+                      data.boot + ":" + xdata.serviceEpoch,
+                      totals.inbound,
+                      totals.outbound,
+                      at,
+                    );
+                    for (const [id, counter] of Object.entries(traffic)) {
+                      const user = s.get(id);
+                      if (!user || user.kind !== "user") continue;
+                      const delta = addObservation(
+                        s,
+                        user,
+                        `node:${current.id}:user:${id}`,
+                        data.boot + ":" + xdata.serviceEpoch,
+                        counter.tx,
+                        counter.rx,
+                        at,
+                      );
+                      sample(s, id, at, delta.inbound, delta.outbound);
+                    }
+                    sample(s, current.id, at, total.inbound, total.outbound);
+                    const latestNode = s.get(current.id)!;
+                    s.put(
+                      "node",
+                      { ...strip(latestNode), online, trafficSeen: at },
+                      undefined,
+                      current.id,
+                    );
+                  })
+                  .immediate();
+                s.resolveAlert(current.id, "stats");
+                const now = Date.now();
+                const nodes = s.list("node");
+                const hostsById = new Map(
+                  s.list("host").map((host) => [host.id, host]),
+                );
+                for (const u of s.list("user")) {
+                  if (
+                    u.nodeIds.includes(current.id) &&
+                    !isUserStale(u, nodes, hostsById, now)
+                  )
+                    s.resolveAlert(u.id, "stale");
+                }
+              } catch {
+                s.alert(
+                  current.id,
+                  "stats",
+                  "Xray Stats API collection failed; host SSH remains reachable.",
+                );
+              }
+            }
+            if (!xservice && h.enabled && current.enabled)
+              s.alert(current.id, "service", "Xray service is not running.");
+            else s.resolveAlert(current.id, "service");
+            continue;
+          }
           if (!activeOpBefore && !activeOpAfter && !revisionChanged) {
             const incompleteInstall = data.manifest?.phase !== "ready";
             const pinnedDrift =
@@ -247,80 +432,84 @@ export async function collectHost(
               current.id,
             );
           }
-        }
-        if (
-          data.service &&
-          typeof data.serviceEpoch === "string" &&
-          data.serviceEpoch.length > 0
-        ) {
-          try {
-            // /traffic tx is client upload (server inbound); rx is client download (server outbound).
-            const { traffic, online } = await statsBatch(s, n, sshClient);
-            s.db
-              .transaction(() => {
-                const totals = Object.values(traffic).reduce(
-                  (v, c) => ({
-                    inbound: v.inbound + c.tx,
-                    outbound: v.outbound + c.rx,
-                  }),
-                  { inbound: 0, outbound: 0 },
-                );
-                const total = nodeDelta(
-                  s,
-                  n.id,
-                  data.boot + ":" + data.serviceEpoch,
-                  totals.inbound,
-                  totals.outbound,
-                  at,
-                );
-                for (const [id, counter] of Object.entries(traffic)) {
-                  const user = s.get(id);
-                  if (!user || user.kind !== "user") continue;
-                  const delta = addObservation(
+          if (
+            data.service &&
+            typeof data.serviceEpoch === "string" &&
+            data.serviceEpoch.length > 0
+          ) {
+            try {
+              // /traffic tx is client upload (server inbound); rx is client download (server outbound).
+              const { traffic, online } = await statsBatch(
+                s,
+                current,
+                sshClient,
+              );
+              s.db
+                .transaction(() => {
+                  const totals = Object.values(traffic).reduce(
+                    (v, c) => ({
+                      inbound: v.inbound + c.tx,
+                      outbound: v.outbound + c.rx,
+                    }),
+                    { inbound: 0, outbound: 0 },
+                  );
+                  const total = nodeDelta(
                     s,
-                    user,
-                    `node:${n.id}:user:${id}`,
+                    current.id,
                     data.boot + ":" + data.serviceEpoch,
-                    counter.tx,
-                    counter.rx,
+                    totals.inbound,
+                    totals.outbound,
                     at,
                   );
-                  sample(s, id, at, delta.inbound, delta.outbound);
-                }
-                sample(s, n.id, at, total.inbound, total.outbound);
-                const current = s.get(n.id)!;
-                s.put(
-                  "node",
-                  { ...strip(current), online, trafficSeen: at },
-                  undefined,
-                  n.id,
-                );
-              })
-              .immediate();
-            s.resolveAlert(n.id, "stats");
-            const now = Date.now();
-            const nodes = s.list("node");
-            const hostsById = new Map(
-              s.list("host").map((host) => [host.id, host]),
-            );
-            for (const u of s.list("user")) {
-              if (
-                u.nodeIds.includes(n.id) &&
-                !isUserStale(u, nodes, hostsById, now)
-              )
-                s.resolveAlert(u.id, "stale");
+                  for (const [id, counter] of Object.entries(traffic)) {
+                    const user = s.get(id);
+                    if (!user || user.kind !== "user") continue;
+                    const delta = addObservation(
+                      s,
+                      user,
+                      `node:${current.id}:user:${id}`,
+                      data.boot + ":" + data.serviceEpoch,
+                      counter.tx,
+                      counter.rx,
+                      at,
+                    );
+                    sample(s, id, at, delta.inbound, delta.outbound);
+                  }
+                  sample(s, current.id, at, total.inbound, total.outbound);
+                  const latestNode = s.get(current.id)!;
+                  s.put(
+                    "node",
+                    { ...strip(latestNode), online, trafficSeen: at },
+                    undefined,
+                    current.id,
+                  );
+                })
+                .immediate();
+              s.resolveAlert(current.id, "stats");
+              const now = Date.now();
+              const nodes = s.list("node");
+              const hostsById = new Map(
+                s.list("host").map((host) => [host.id, host]),
+              );
+              for (const u of s.list("user")) {
+                if (
+                  u.nodeIds.includes(current.id) &&
+                  !isUserStale(u, nodes, hostsById, now)
+                )
+                  s.resolveAlert(u.id, "stale");
+              }
+            } catch {
+              s.alert(
+                current.id,
+                "stats",
+                "Traffic Stats API collection failed; host SSH remains reachable.",
+              );
             }
-          } catch {
-            s.alert(
-              n.id,
-              "stats",
-              "Traffic Stats API collection failed; host SSH remains reachable.",
-            );
           }
+          if (!data.service && h.enabled && current.enabled)
+            s.alert(current.id, "service", "Hysteria 2 service is not running.");
+          else s.resolveAlert(current.id, "service");
         }
-        if (!data.service && h.enabled && n.enabled)
-          s.alert(n.id, "service", "Hysteria 2 service is not running.");
-        else s.resolveAlert(n.id, "service");
       }
     };
     if (runner) await runCollection();
@@ -368,27 +557,66 @@ async function urgent(s: Store, owner: string) {
         20000,
       );
       try {
-        if (
-          n &&
-          !n.deleted &&
-          !n.deleting &&
-          n.status === "ready" &&
-          n.service !== false
-        ) {
-          await statsApi(s, n, "/kick", p.userIds);
-        }
-        finish(s, task, "succeeded");
-        progressed = true;
-        if (n && !n.deleted) {
-          const current = s.get(n.id)!;
-          const online = { ...current.online };
-          for (const id of p.userIds) delete online[id];
-          s.put("node", { ...strip(current), online }, undefined, n.id);
+        if (task.kind === "xray-sync") {
+          if (
+            n &&
+            !n.deleted &&
+            !n.deleting &&
+            n.status === "ready" &&
+            nodeProtocol(n) === "vless-reality"
+          ) {
+            const host = s.get(n.hostId);
+            const serviceEnabled = Boolean(
+              host && !host.deleted && !host.deleting && host.enabled && n.enabled,
+            );
+            const effectiveStop = p.stop === true || !serviceEnabled;
+            const effectiveRestart = !effectiveStop && p.restart === true;
+            await syncXrayUsers(s, n, {
+              restart: effectiveRestart,
+              stop: effectiveStop,
+            });
+            const latest = s.get(n.id);
+            if (latest && !latest.deleted) {
+              const activeClients = effectiveStop
+                ? []
+                : eligibleVlessClients(s, latest);
+              s.put(
+                "node",
+                {
+                  ...strip(latest),
+                  xrayUsersActive: activeClients.length > 0,
+                  ...(effectiveRestart || effectiveStop ? { online: {} } : {}),
+                },
+                undefined,
+                n.id,
+              );
+            }
+          }
+          finish(s, task, "succeeded");
+          progressed = true;
+        } else {
+          if (
+            n &&
+            !n.deleted &&
+            !n.deleting &&
+            n.status === "ready" &&
+            n.service !== false
+          ) {
+            await statsApi(s, n, "/kick", p.userIds);
+          }
+          finish(s, task, "succeeded");
+          progressed = true;
+          if (n && !n.deleted) {
+            const current = s.get(n.id)!;
+            const online = { ...current.online };
+            for (const id of p.userIds) delete online[id];
+            s.put("node", { ...strip(current), online }, undefined, n.id);
+          }
         }
         if (
           !s.db
             .query(
-              "SELECT id FROM tasks WHERE host=? AND kind='kick' AND state IN ('queued','running')",
+              "SELECT id FROM tasks WHERE host=? AND kind IN ('kick','xray-sync') AND state IN ('queued','running')",
             )
             .get(task.host)
         )
@@ -452,8 +680,14 @@ function enforce(s: Store) {
       (!u.expires || Date.parse(u.expires) > now) &&
       !uExhausted;
     if (!allowed) {
-      for (const n of nodes)
-        if (n.online?.[u.id]) queueKick(s, n.hostId, n.id, [u.id]);
+      for (const n of nodes) {
+        if (nodeProtocol(n) === "vless-reality") {
+          if (n.status === "ready" && !n.deleting && n.online?.[u.id])
+            queueXraySync(s, n.hostId, n.id);
+        } else if (n.online?.[u.id]) {
+          queueKick(s, n.hostId, n.id, [u.id]);
+        }
+      }
     }
     if (isUserStale(u, nodes, hostsById, now))
       s.alert(
@@ -466,8 +700,24 @@ function enforce(s: Store) {
   for (const h of hostsById.values()) {
     if (isExhausted(h)) {
       s.alert(h.id, "quota", "VPS traffic allowance exhausted.");
-      for (const n of nodes.filter((n) => n.hostId === h.id))
-        queueKick(s, n.hostId, n.id, Object.keys(n.online || {}));
+      for (const n of nodes.filter((n) => n.hostId === h.id)) {
+        if (nodeProtocol(n) === "vless-reality") {
+          if (
+            n.status === "ready" &&
+            !n.deleting &&
+            (Object.keys(n.online || {}).length > 0 ||
+              n.xrayUsersActive !== false)
+          ) {
+            const serviceEnabled = Boolean(h.enabled && n.enabled);
+            queueXraySync(s, n.hostId, n.id, {
+              restart: serviceEnabled,
+              stop: !serviceEnabled,
+            });
+          }
+        } else {
+          queueKick(s, n.hostId, n.id, Object.keys(n.online || {}));
+        }
+      }
     } else resolveIfOpen(h.id, "quota");
     if (
       !h.deleting &&
