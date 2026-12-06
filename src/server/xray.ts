@@ -365,19 +365,6 @@ PY
 )
   printf 'Selected REALITY target: %s\\n' "$selected_target"
 fi
-python3 - "$selected_target" <<'PY'
-import json, os, sys
-target = sys.argv[1]
-m = json.loads(${JSON.stringify(manifestTemplate)})
-m['realityTarget'] = target
-m['phase'] = 'installing'
-old = json.load(open('/etc/jetyet/xray/manifest.json')) if os.path.exists('/etc/jetyet/xray/manifest.json') else None
-if old and old.get('configHash'):
-    m['configHash'] = old['configHash']
-with open('/etc/jetyet/xray/manifest.json.next', 'w') as f:
-    json.dump(m, f)
-os.replace('/etc/jetyet/xray/manifest.json.next', '/etc/jetyet/xray/manifest.json')
-PY
 case "$(uname -m)" in x86_64) arch=64;; aarch64|arm64) arch=arm64-v8a;; *) echo 'Supported architectures: amd64, arm64' >&2; exit 1;; esac
 staged_bin=/usr/local/bin/xray
 bin_replaced=0
@@ -407,7 +394,22 @@ with open('/etc/jetyet/xray/config.json.next', 'w') as f:
     json.dump(cfg, f, indent=2)
 os.chmod('/etc/jetyet/xray/config.json.next', 0o600)
 PY
-"$staged_bin" run -test -config /etc/jetyet/xray/config.json.next >/dev/null
+"$staged_bin" run -test -format json -config /etc/jetyet/xray/config.json.next >/dev/null
+had_prev_manifest=0
+if test -f /etc/jetyet/xray/manifest.json; then
+  cp /etc/jetyet/xray/manifest.json /etc/jetyet/xray/manifest.previous.json
+  had_prev_manifest=1
+fi
+python3 - "$selected_target" <<'PY'
+import json, os, sys
+target = sys.argv[1]
+m = json.loads(${JSON.stringify(manifestTemplate)})
+m['realityTarget'] = target
+m['phase'] = 'installing'
+with open('/etc/jetyet/xray/manifest.json.next', 'w') as f:
+    json.dump(m, f)
+os.replace('/etc/jetyet/xray/manifest.json.next', '/etc/jetyet/xray/manifest.json')
+PY
 had_prev_bin=0
 had_prev_cfg=0
 if test "$bin_replaced" = 1; then
@@ -437,6 +439,9 @@ if ! systemctl restart ${XRAY_SERVICE} || ! (sleep 2 && systemctl is-active --qu
     mv /etc/jetyet/xray/config.previous.json /etc/jetyet/xray/config.json
     chmod 600 /etc/jetyet/xray/config.json
   fi
+  if test "$had_prev_manifest" = 1; then
+    mv /etc/jetyet/xray/manifest.previous.json /etc/jetyet/xray/manifest.json
+  fi
   if test "$had_prev_bin" = 1 || test "$had_prev_cfg" = 1; then
     systemctl restart ${XRAY_SERVICE} || true
   fi
@@ -459,6 +464,7 @@ with open('/etc/jetyet/xray/manifest.json.next', 'w') as f:
     json.dump(m, f)
 os.replace('/etc/jetyet/xray/manifest.json.next', '/etc/jetyet/xray/manifest.json')
 PY
+rm -f /etc/jetyet/xray/manifest.previous.json
 echo 'Deployment verified'
 `;
 }
@@ -538,28 +544,23 @@ for ib in cfg.get('inbounds', []):
 if vless_ib is None:
     raise SystemExit('Missing vless-in inbound')
 
-old_clients = vless_ib.get('settings', {}).get('clients', [])
-old_map = {c.get('email'): c.get('id') for c in old_clients if c.get('email')}
 new_map = {c['email']: c['id'] for c in desired}
-
-to_remove = [email for email, uid in old_map.items() if email not in new_map or new_map[email] != uid]
-to_add = [c for c in desired if c['email'] not in old_map or old_map[c['email']] != c['id']]
 
 stop = ${opts.stop ? "True" : "False"}
 restart = ${opts.restart ? "True" : "False"}
 active = subprocess.run(['systemctl', 'is-active', '--quiet', '${XRAY_SERVICE}']).returncode == 0
 
-def list_live_emails():
+def list_live_users():
     r = subprocess.run(
-        ['/usr/local/bin/xray', 'api', 'lsu', '--server=127.0.0.1:${XRAY_API_PORT}', '-tag', '${XRAY_INBOUND_TAG}'],
+        ['/usr/local/bin/xray', 'api', 'inbounduser', '--server=127.0.0.1:${XRAY_API_PORT}', '-tag', '${XRAY_INBOUND_TAG}'],
         capture_output=True,
         text=True,
         timeout=15,
     )
     if r.returncode != 0:
-        raise SystemExit(f'xray api lsu failed: {(r.stderr or r.stdout).strip()}')
-    data = json.loads(r.stdout) if r.stdout.strip() else {}
-    return {u.get('email') for u in (data.get('users') or []) if u.get('email')}
+        raise SystemExit('xray api inbounduser failed')
+    data = json.loads(r.stdout)
+    return {u['email']: u['account']['id'] for u in (data.get('users') or [])}
 
 def persist_config():
     vless_ib.setdefault('settings', {})['clients'] = desired
@@ -578,11 +579,9 @@ elif restart:
     subprocess.run(['systemctl', 'restart', '${XRAY_SERVICE}'], check=True)
 else:
     if active:
-        live_emails = list_live_emails()
-        changed_emails = {email for email, uid in old_map.items() if email in new_map and new_map[email] != uid}
-        to_remove = sorted((live_emails - set(new_map.keys())) | (live_emails & changed_emails))
-        to_add_emails = (set(new_map.keys()) - live_emails) | changed_emails
-        to_add = [c for c in desired if c['email'] in to_add_emails]
+        live_users = list_live_users()
+        to_remove = sorted(email for email, uid in live_users.items() if new_map.get(email) != uid)
+        to_add = [c for c in desired if live_users.get(c['email']) != c['id']]
         if to_remove:
             r = subprocess.run(
                 ['/usr/local/bin/xray', 'api', 'rmu', '--server=127.0.0.1:${XRAY_API_PORT}', '-tag', '${XRAY_INBOUND_TAG}', *to_remove],
@@ -592,12 +591,16 @@ else:
             )
             if r.returncode != 0 or 'failed' in (r.stdout + r.stderr).lower():
                 raise SystemExit(f'xray api rmu failed: {(r.stderr or r.stdout).strip()}')
-            after_rmu = list_live_emails()
-            still_present = after_rmu & set(to_remove)
+            still_present = set(list_live_users()) & set(to_remove)
             if still_present:
                 raise SystemExit(f'xray api rmu did not remove users: {sorted(still_present)}')
         if to_add:
-            payload = {'inbounds': [{'tag': '${XRAY_INBOUND_TAG}', 'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': to_add}}]}
+            payload = {'inbounds': [{
+                'tag': '${XRAY_INBOUND_TAG}',
+                'port': vless_ib['port'],
+                'protocol': 'vless',
+                'settings': {'decryption': 'none', 'clients': to_add},
+            }]}
             fd, tmp_add = tempfile.mkstemp(prefix='jetyet-adu-', suffix='.json')
             try:
                 with os.fdopen(fd, 'w') as f:
@@ -613,9 +616,8 @@ else:
             finally:
                 if os.path.exists(tmp_add):
                     os.unlink(tmp_add)
-        verified_live = list_live_emails()
-        if verified_live != set(new_map.keys()):
-            raise SystemExit(f'Live Xray user verification mismatch: expected {len(new_map)}, got {len(verified_live)}')
+        if list_live_users() != new_map:
+            raise SystemExit('Live Xray users do not match the desired credentials')
     persist_config()
 PY
 `;
