@@ -233,21 +233,34 @@ PY
     tuning_log "XanMod kernel skipped (apt-get unavailable)"
   else
     xanmod_pkg="linux-xanmod-lts-$xanmod_abi"
-    if dpkg -s "$xanmod_pkg" 2>/dev/null | grep -q '^Status: install ok installed$'; then
+    xanmod_codename=$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null || true)
+    if [[ -z "$xanmod_codename" ]] && command -v lsb_release >/dev/null 2>&1; then
+      xanmod_codename=$(lsb_release -sc 2>/dev/null || true)
+    fi
+    if [[ -z "$xanmod_codename" ]]; then
+      tuning_log "XanMod kernel skipped (unable to determine OS codename)"
+    elif dpkg -s "$xanmod_pkg" 2>/dev/null | grep -q '^Status: install ok installed$'; then
       tuning_log "$xanmod_pkg is already installed but running kernel is $(uname -r); check GRUB default boot entry"
-    elif (
-      (command -v gpg >/dev/null 2>&1 && test -e /etc/ssl/certs/ca-certificates.crt || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates)) &&
-      mkdir -p /usr/share/keyrings /etc/apt/sources.list.d &&
-      curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/xanmod-archive-keyring.gpg &&
-      printf 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org releases main\n' > /etc/apt/sources.list.d/xanmod-release.list &&
-      apt-get update -qq &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
-    ); then
-      kernel_reboot_required=1
-      tuning_log "installed $xanmod_pkg (BBRv3); VPS reboot scheduled"
-      echo 'KERNEL_REBOOT_REQUIRED=1'
     else
-      tuning_log "XanMod kernel installation failed; continuing with stock kernel"
+      xanmod_err_file=$(mktemp /tmp/jetyet-xanmod-err.XXXXXX)
+      if (
+        (command -v gpg >/dev/null 2>&1 && test -e /etc/ssl/certs/ca-certificates.crt || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates)) &&
+        mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d &&
+        curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
+        printf 'deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org %s main\n' "$xanmod_codename" > /etc/apt/sources.list.d/xanmod-release.list &&
+        apt-get update -qq &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
+      ) 2>"$xanmod_err_file"; then
+        rm -f "$xanmod_err_file"
+        kernel_reboot_required=1
+        tuning_log "installed $xanmod_pkg (BBRv3); VPS reboot scheduled"
+        echo 'KERNEL_REBOOT_REQUIRED=1'
+      else
+        xanmod_err=$(tail -n 3 "$xanmod_err_file" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')
+        if [[ -z "$xanmod_err" ]]; then xanmod_err="unknown error"; fi
+        rm -f "$xanmod_err_file" /etc/apt/sources.list.d/xanmod-release.list
+        tuning_log "XanMod kernel installation failed ($xanmod_codename/$xanmod_pkg: $xanmod_err); continuing with stock kernel"
+      fi
     fi
   fi
 fi
