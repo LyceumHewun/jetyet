@@ -1701,16 +1701,6 @@ function App() {
                                                       (tNode.status &&
                                                         tNode.status !==
                                                           "draft")) &&
-                                                      tNode.tuning &&
-                                                      tNode.kernelTuning && (
-                                                        <Chip className="accent-chip">
-                                                          XanMod BBRv3
-                                                        </Chip>
-                                                      )}
-                                                    {(tNode.version ||
-                                                      (tNode.status &&
-                                                        tNode.status !==
-                                                          "draft")) &&
                                                       (tNode.tlsSecurity ===
                                                       "pinned" ? (
                                                         <>

@@ -156,7 +156,7 @@ if resources=$(LC_ALL=C free -b) &&
   apply_sysctl net.ipv4.tcp_keepalive_probes 5 || true
 
   if [[ -n "$sysctl_lines" ]]; then
-    printf '%s' "$sysctl_lines" > /etc/sysctl.d/90-jetyet-tcp.conf || tuning_log 'TCP sysctl config could not be persisted'
+    printf '%s' "$sysctl_lines" > /etc/sysctl.d/95-jetyet-tcp.conf || tuning_log 'TCP sysctl config could not be persisted'
   fi
 
   swap_file=/var/lib/jetyet.swap
@@ -233,14 +233,14 @@ PY
     tuning_log "XanMod kernel skipped (apt-get unavailable)"
   else
     xanmod_pkg="linux-xanmod-lts-$xanmod_abi"
-    if (
-      if ! command -v gpg >/dev/null 2>&1; then
-        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates
-      fi
-      mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
-      curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/xanmod-archive-keyring.gpg
-      printf 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main\n' > /etc/apt/sources.list.d/xanmod-release.list
-      apt-get update -qq
+    if dpkg -s "$xanmod_pkg" 2>/dev/null | grep -q '^Status: install ok installed$'; then
+      tuning_log "$xanmod_pkg is already installed but running kernel is $(uname -r); check GRUB default boot entry"
+    elif (
+      (command -v gpg >/dev/null 2>&1 && test -e /etc/ssl/certs/ca-certificates.crt || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates)) &&
+      mkdir -p /usr/share/keyrings /etc/apt/sources.list.d &&
+      curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/xanmod-archive-keyring.gpg &&
+      printf 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org releases main\n' > /etc/apt/sources.list.d/xanmod-release.list &&
+      apt-get update -qq &&
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
     ); then
       kernel_reboot_required=1

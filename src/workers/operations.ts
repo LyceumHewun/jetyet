@@ -362,7 +362,7 @@ export async function runOperation(
             "Rebooting VPS to activate XanMod LTS (BBRv3) kernel",
           );
           await run(
-            "nohup bash -c 'sleep 2 && systemctl reboot' >/dev/null 2>&1 &",
+            "systemd-run --on-active=2s systemctl reboot >/dev/null 2>&1 || nohup bash -c 'sleep 2 && systemctl reboot' </dev/null >/dev/null 2>&1 &",
           );
         }
       } else {

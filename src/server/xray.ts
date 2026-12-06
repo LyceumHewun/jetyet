@@ -492,7 +492,7 @@ ${
   manual && options.tuning && options.kernelTuning
     ? `if test "\${kernel_reboot_required:-0}" = 1; then
   echo 'Rebooting VPS in 3 seconds to activate XanMod LTS (BBRv3) kernel...'
-  nohup bash -c 'sleep 3 && systemctl reboot' >/dev/null 2>&1 &
+  systemd-run --on-active=3s systemctl reboot >/dev/null 2>&1 || nohup bash -c 'sleep 3 && systemctl reboot' </dev/null >/dev/null 2>&1 9>&- &
 fi`
     : ""
 }

@@ -19,11 +19,13 @@ readonly SERVICES=(
 
 readonly BUN_BIN="/usr/local/bin/bun"
 readonly HYSTERIA_BIN="/usr/local/bin/hysteria"
+readonly XRAY_BIN="/usr/local/bin/xray"
 readonly MIHOMO_BIN="/usr/local/bin/mihomo"
 readonly SINGBOX_BIN="/usr/local/bin/sing-box"
 
 readonly MIN_BUN_VERSION="1.3.5"
 readonly MIN_HYSTERIA_VERSION="2.12.3"
+readonly MIN_XRAY_VERSION="25.1.1"
 readonly MIN_SINGBOX_VERSION="1.13.0"
 
 REPO="${JETYET_REPO:-$DEFAULT_REPO}"
@@ -142,7 +144,7 @@ Options:
   --ref <ref>               Git branch, tag, or commit SHA to deploy (default: ${DEFAULT_REF}, or previous ref on upgrade)
   --repo <owner/repo>       GitHub repository (default: ${DEFAULT_REPO}, or previous repo on upgrade)
   --gh-proxy <url>          GitHub download proxy prefix (or env GH_PROXY)
-  --with-deps               Upgrade Bun, Hysteria 2, mihomo, and sing-box during upgrade
+  --with-deps               Upgrade Bun, Hysteria 2, Xray-core, mihomo, and sing-box during upgrade
   --insecure-skip-checksum  Allow dependency downloads when official SHA-256 metadata is unreachable
   --purge                   With uninstall: permanently delete ${CONFIG_DIR}, ${STATE_DIR}, and script-created user ${SERVICE_USER}
   --remove-deps             With uninstall: remove unmodified binaries installed by this script
@@ -151,7 +153,7 @@ Options:
 
 Environment overrides:
   JETYET_REPO, JETYET_REF, GH_PROXY, JETYET_SKIP_CHECKSUM,
-  BUN_VERSION, HYSTERIA_VERSION, MIHOMO_VERSION, SING_BOX_VERSION
+  BUN_VERSION, HYSTERIA_VERSION, XRAY_VERSION, MIHOMO_VERSION, SING_BOX_VERSION
 EOF
 }
 
@@ -662,6 +664,10 @@ fetch_checksum_from_txt() {
   fi
 
   awk -v asset="$asset_name" '
+    $1 ~ /^(SHA2-256|SHA256)=$/ && $2 ~ /^[0-9a-fA-F]{64}$/ {
+      print tolower($2)
+      exit 0
+    }
     $1 ~ /^[0-9a-fA-F]{64}$/ {
       file = $2
       sub(/^\*/, "", file)
@@ -732,6 +738,16 @@ read_hysteria_version_from_bin() {
   printf '%s\n' "$ver"
 }
 
+read_xray_version_from_bin() {
+  local bin="$1"
+  local out
+  out=$("$bin" version 2>/dev/null) || return 1
+  local ver
+  ver=$(printf '%s\n' "$out" | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  [[ -n "$ver" ]] || return 1
+  printf '%s\n' "$ver"
+}
+
 read_mihomo_version_from_bin() {
   local bin="$1"
   local out
@@ -760,6 +776,11 @@ installed_bun_version() {
 installed_hysteria_version() {
   [[ -f "$HYSTERIA_BIN" && -x "$HYSTERIA_BIN" && ! -L "$HYSTERIA_BIN" ]] || return 1
   read_hysteria_version_from_bin "$HYSTERIA_BIN"
+}
+
+installed_xray_version() {
+  [[ -f "$XRAY_BIN" && -x "$XRAY_BIN" && ! -L "$XRAY_BIN" ]] || return 1
+  read_xray_version_from_bin "$XRAY_BIN"
 }
 
 installed_mihomo_version() {
@@ -803,7 +824,7 @@ write_manifest_atomic() {
     printf 'CREATED_USER 0\n' >>"$tmp"
   fi
   local dep
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     if [[ -n "${MANIFEST_DEP_SHA[$dep]:-}" ]]; then
       printf 'DEP %s %s\n' "$dep" "${MANIFEST_DEP_SHA[$dep]}" >>"$tmp"
     fi
@@ -1137,6 +1158,82 @@ stage_singbox() {
   info "Staged sing-box ${installed_ver}."
 }
 
+stage_xray() {
+  local force="${1:-0}"
+  local pinned=0
+  local target_ver=""
+  if [[ -n "${XRAY_VERSION:-}" ]]; then
+    pinned=1
+    target_ver="${XRAY_VERSION#v}"
+    [[ "$target_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+      fail "Invalid XRAY_VERSION: ${XRAY_VERSION} (expected format like v25.10.15)."
+    version_ge "$target_ver" "$MIN_XRAY_VERSION" ||
+      fail "Pinned XRAY_VERSION=${target_ver} is older than required ${MIN_XRAY_VERSION}."
+  fi
+
+  local current=""
+  current=$(installed_xray_version 2>/dev/null || true)
+
+  if ((pinned == 1)); then
+    if ((force == 0)) && [[ "$current" == "$target_ver" ]]; then
+      info "Xray-core ${current} already matches pinned XRAY_VERSION=${target_ver}; skipping."
+      return 0
+    fi
+  elif ((force == 0)) && [[ -n "$current" ]] && version_ge "$current" "$MIN_XRAY_VERSION"; then
+    info "Xray-core ${current} already satisfies >= ${MIN_XRAY_VERSION}; skipping."
+    return 0
+  fi
+
+  local ver="$target_ver"
+  if [[ -z "$ver" ]]; then
+    local tag
+    tag=$(resolve_latest_tag "XTLS/Xray-core") || fail "Unable to resolve latest Xray-core release."
+    ver="${tag#v}"
+    version_ge "$ver" "$MIN_XRAY_VERSION" ||
+      fail "Resolved Xray-core version ${ver} is older than required ${MIN_XRAY_VERSION}."
+  fi
+
+  local xray_arch="64"
+  if [[ "$ARCH" == "arm64" ]]; then
+    xray_arch="arm64-v8a"
+  fi
+  local asset="Xray-linux-${xray_arch}.zip"
+  local zip_path="${WORK_DIR}/${asset}"
+  local extract_dir="${WORK_DIR}/xray"
+  rm -rf "$extract_dir"
+  mkdir -p "$extract_dir"
+
+  info "Downloading Xray-core v${ver} (${asset})..."
+  download_file "https://github.com/XTLS/Xray-core/releases/download/v${ver}/${asset}" "$zip_path"
+  verify_asset_checksum "XTLS/Xray-core" "v${ver}" "$asset" "$zip_path" "${asset}.dgst" ||
+    fail "Checksum verification failed for ${asset}."
+  unzip -oq "$zip_path" xray -d "$extract_dir"
+
+  local bin_candidate="${extract_dir}/xray"
+  [[ -f "$bin_candidate" ]] || fail "xray binary not found inside ${asset}."
+
+  local probe_bin="${UNPRIV_WORK_DIR}/xray"
+  install -m 0755 "$bin_candidate" "$probe_bin"
+  ((EUID == 0)) && chown "${SERVICE_USER}:${SERVICE_USER}" "$probe_bin"
+
+  local out installed_ver
+  out=$(run_unprivileged "$probe_bin" version 2>/dev/null) ||
+    fail "Downloaded Xray-core binary failed to execute."
+  installed_ver=$(printf '%s\n' "$out" | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  [[ -n "$installed_ver" ]] || fail "Unable to parse version from downloaded Xray-core binary."
+  version_ge "$installed_ver" "$MIN_XRAY_VERSION" ||
+    fail "Downloaded Xray-core ${installed_ver} is older than required ${MIN_XRAY_VERSION}."
+  if ((pinned == 1)) && [[ "$installed_ver" != "$target_ver" ]]; then
+    fail "Downloaded Xray-core ${installed_ver} does not match pinned ${target_ver}."
+  fi
+
+  local staged="${STAGED_DEPS_DIR}/xray"
+  install -m 0755 "$bin_candidate" "$staged"
+  STAGED_DEP_BIN["$XRAY_BIN"]="$staged"
+  STAGED_DEP_SHA["$XRAY_BIN"]=$(sha256_file "$staged")
+  info "Staged Xray-core ${installed_ver}."
+}
+
 stage_dependencies() {
   local force="${1:-0}"
   STAGED_BUN_BIN=""
@@ -1144,13 +1241,14 @@ stage_dependencies() {
   STAGED_DEP_SHA=()
   stage_bun "$force"
   stage_hysteria "$force"
+  stage_xray "$force"
   stage_mihomo "$force"
   stage_singbox "$force"
 }
 
 commit_staged_dependencies() {
   local dep staged
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     staged="${STAGED_DEP_BIN[$dep]:-}"
     [[ -n "$staged" ]] || continue
     run_root install -o root -g root -m 0755 "$staged" "$dep"
@@ -1160,7 +1258,7 @@ commit_staged_dependencies() {
 
 verify_runtime_binaries() {
   local bin
-  for bin in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for bin in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     [[ -f "$bin" && -x "$bin" && ! -L "$bin" ]] || fail "Executable binary missing at ${bin}."
     run_as_jetyet test -x "$bin" || fail "The ${SERVICE_USER} account must be able to execute ${bin}."
   done
@@ -1177,6 +1275,12 @@ verify_runtime_binaries() {
   v=$(printf '%s\n' "$out" | grep -oE 'v2\.[0-9]+\.[0-9]+' | head -n 1 | sed 's/^v//' || true)
   [[ -n "$v" ]] && version_ge "$v" "$MIN_HYSTERIA_VERSION" ||
     fail "Hysteria 2 v${v:-unknown} at ${HYSTERIA_BIN} is older than required v${MIN_HYSTERIA_VERSION}."
+
+  out=$(run_as_jetyet "$XRAY_BIN" version 2>/dev/null) ||
+    fail "The ${SERVICE_USER} account failed to run ${XRAY_BIN}."
+  v=$(printf '%s\n' "$out" | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  [[ -n "$v" ]] && version_ge "$v" "$MIN_XRAY_VERSION" ||
+    fail "Xray-core ${v:-unknown} at ${XRAY_BIN} is older than required ${MIN_XRAY_VERSION}."
 
   run_as_jetyet "$MIHOMO_BIN" -v >/dev/null 2>&1 ||
     fail "The ${SERVICE_USER} account failed to run ${MIHOMO_BIN}."
@@ -1332,7 +1436,7 @@ snapshot_live_state() {
 
   local dep
   TX_DEP_PREV_SHA=()
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     if [[ -n "${STAGED_DEP_BIN[$dep]:-}" ]]; then
       if run_root test -e "$dep"; then
         TX_DEP_EXISTED["$dep"]=1
@@ -1446,7 +1550,7 @@ rollback_transaction() {
   fi
 
   local dep
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     if [[ -n "${STAGED_DEP_BIN[$dep]:-}" ]]; then
       if ((${TX_DEP_EXISTED[$dep]:-0} == 1)); then
         run_root install -o root -g root -m 0755 "${TX_PREV_DEPS_DIR}/$(basename "$dep")" "$dep" || rollback_ok=0
@@ -1521,7 +1625,7 @@ rollback_transaction() {
 
 update_manifest_for_committed_deps() {
   local dep prev_manifest_sha prev_file_sha
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     if [[ -n "${STAGED_DEP_SHA[$dep]:-}" ]]; then
       if ((${TX_DEP_EXISTED[$dep]:-0} == 0)); then
         MANIFEST_DEP_SHA["$dep"]="${STAGED_DEP_SHA[$dep]}"
@@ -1741,7 +1845,7 @@ cmd_uninstall() {
 
   local managed_list=()
   local dep
-  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
+  for dep in "$BUN_BIN" "$HYSTERIA_BIN" "$XRAY_BIN" "$MIHOMO_BIN" "$SINGBOX_BIN"; do
     [[ -n "${MANIFEST_DEP_SHA[$dep]:-}" ]] && managed_list+=("$dep")
   done
 
@@ -1893,6 +1997,8 @@ cmd_status() {
   printf '    %-12s %s\n' "bun" "${v:-missing}"
   v=$(installed_hysteria_version 2>/dev/null || true)
   printf '    %-12s %s\n' "hysteria" "${v:-missing}"
+  v=$(installed_xray_version 2>/dev/null || true)
+  printf '    %-12s %s\n' "xray" "${v:-missing}"
   v=$(installed_mihomo_version 2>/dev/null || true)
   printf '    %-12s %s\n' "mihomo" "${v:-missing}"
   v=$(installed_singbox_version 2>/dev/null || true)
