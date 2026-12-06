@@ -650,10 +650,10 @@ export const zhHans = {
   "Hide guide": "收起指南",
   "Show variables": "查看变量说明",
   "LIQUID VARIABLES": "LIQUID 变量",
-  "Array of authorized Hysteria 2 sing-box outbound objects (each with tag, type, server, port, password, tls).":
-    "已授权的 Hysteria 2 sing-box 出站对象数组（包含 tag、type、server、port、password、tls 等字段）。",
-  "Array of authorized Hysteria 2 mihomo proxy objects (each with name, type, server, port, password).":
-    "已授权的 Hysteria 2 mihomo 代理对象数组（包含 name、type、server、port、password 等字段）。",
+  "Array of authorized sing-box outbound objects (Hysteria 2 and VLESS).":
+    "已授权的 sing-box 出站对象数组（包含 Hysteria 2 与 VLESS 节点）。",
+  "Array of authorized mihomo proxy objects (Hysteria 2 and VLESS).":
+    "已授权的 mihomo 代理对象数组（包含 Hysteria 2 与 VLESS 节点）。",
   "List of authorized outbound tags, or [\"DIRECT\"] when no active nodes are available.":
     "已授权出站标签列表；无可用节点时为 [\"DIRECT\"]。",
   "List of authorized proxy names, or [\"DIRECT\"] when no active nodes are available.":
@@ -678,7 +678,7 @@ export const zhHans = {
   "Output format": "输出格式",
   "Locked to {0} by the selected template. Clear template to choose another format.":
     "已由所选模板锁定为 {0}。清除模板后可选择其他格式。",
-  "Shadowrocket · Hysteria 2 node list": "Shadowrocket · Hysteria 2 节点列表",
+  "Shadowrocket · Hysteria 2 node list": "Shadowrocket · 节点 URI 列表",
   "{0} · Default: {1}": "{0} · 默认：{1}",
   "No subscription links yet": "暂无可用订阅链接",
   "Subscription links appear once at least one active node is assigned to your account.":
@@ -839,6 +839,9 @@ export const zhHans = {
   "Target Xray-core version": "目标 Xray-core 版本",
   "Explicit Xray-core release version (e.g. {0}).":
     "显式指定 Xray-core 发布版本（例如 {0}）。",
+  "REALITY & VISION": "REALITY 与 Vision",
+  "VLESS NODE": "VLESS 节点",
+  "Sync Xray users": "同步 Xray 用户",
   "REALITY & TLS": "REALITY 与 TLS",
   "REALITY target domain": "REALITY 伪装目标域名",
   "Optional. Leave blank to auto-select the lowest-latency reachable default target from the VPS ({0}).":

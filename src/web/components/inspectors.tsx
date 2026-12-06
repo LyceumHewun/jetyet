@@ -234,9 +234,10 @@ export function DeployCommandModal({
             <div className="chip-group">
               {protocol === "vless-reality" ? (
                 <>
-                  <Chip>VLESS · REALITY</Chip>
+                  <Chip>VLESS</Chip>
+                  <Chip>Vision</Chip>
                   <Chip mono>
-                    {realityTarget || translate("Auto-select target")}
+                    {`REALITY · ${realityTarget || translate("Auto-select target")}`}
                   </Chip>
                   {fingerprint && <Chip>{fingerprint}</Chip>}
                 </>

@@ -118,10 +118,10 @@ export function TemplateAuthoringHelp({
                   <dd>
                     {isSingBox
                       ? translate(
-                          "Array of authorized Hysteria 2 sing-box outbound objects (each with tag, type, server, port, password, tls).",
+                          "Array of authorized sing-box outbound objects (Hysteria 2 and VLESS).",
                         )
                       : translate(
-                          "Array of authorized Hysteria 2 mihomo proxy objects (each with name, type, server, port, password).",
+                          "Array of authorized mihomo proxy objects (Hysteria 2 and VLESS).",
                         )}
                   </dd>
                 </div>

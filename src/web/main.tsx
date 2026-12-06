@@ -736,12 +736,13 @@ function App() {
     message = "Queued",
   ) => void run(() => api(path, method, body), message).catch(() => {});
 
-  const save = (kind: string, row?: Row) =>
+  const save = (kind: string, row?: Row, defaults?: Record<string, any>) =>
     setStage(() => (
       <EntityForm
-        key={row?.id || "new"}
+        key={row?.id || `${kind}-${defaults?.hostId || "new"}-${defaults?.protocol || ""}`}
         kind={kind}
         row={row}
+        defaults={defaults}
         state={state}
         onClose={() => setStage(null)}
         onSave={async (data) => {
@@ -1585,7 +1586,7 @@ function App() {
                                           <span className="kpi-label">
                                             {tNode
                                               ? tIsVless
-                                                ? translate("VLESS REALITY NODE")
+                                                ? translate("VLESS NODE")
                                                 : translate("HYSTERIA 2 NODE")
                                               : translate("QUICK ACTIONS")}
                                           </span>
@@ -1602,7 +1603,7 @@ function App() {
                                                   tn.id,
                                                   nodeProtocol(tn) ===
                                                   "vless-reality"
-                                                    ? "VLESS · REALITY"
+                                                    ? "VLESS"
                                                     : "Hysteria 2",
                                                 ] as [string, string],
                                             )}
@@ -1634,9 +1635,11 @@ function App() {
                                                 </Chip>
                                                 {tIsVless ? (
                                                   <>
-                                                    <Chip>VLESS · REALITY</Chip>
+                                                    <Chip>VLESS</Chip>
+                                                    <Chip>Vision</Chip>
                                                     {tNode.realityTarget && (
                                                       <Chip mono>
+                                                        REALITY ·{" "}
                                                         {tNode.realityTarget}
                                                       </Chip>
                                                     )}
@@ -1778,7 +1781,18 @@ function App() {
                                               {tNodes.length < 2 && (
                                                 <Button
                                                   className="quick-row-btn"
-                                                  onClick={() => save("nodes")}
+                                                  onClick={() =>
+                                                    save("nodes", undefined, {
+                                                      hostId: target.id,
+                                                      protocol: tNodes.some(
+                                                        (tn) =>
+                                                          nodeProtocol(tn) ===
+                                                          "hysteria2",
+                                                      )
+                                                        ? "vless-reality"
+                                                        : "hysteria2",
+                                                    })
+                                                  }
                                                 >
                                                   <span>
                                                     {translate("Attach Node")}
@@ -1793,7 +1807,11 @@ function App() {
                                           ) : (
                                             <Button
                                               variant="primary"
-                                              onClick={() => save("nodes")}
+                                              onClick={() =>
+                                                save("nodes", undefined, {
+                                                  hostId: target.id,
+                                                })
+                                              }
                                             >
                                               <Plus size={14} />
                                               {translate("Attach Node")}

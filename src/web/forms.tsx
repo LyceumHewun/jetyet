@@ -650,12 +650,14 @@ export const newQuota = () => ({
 export function EntityForm({
   kind,
   row,
+  defaults,
   state,
   onClose,
   onSave,
 }: {
   kind: string;
   row?: Row;
+  defaults?: Record<string, any>;
   state: State;
   onClose: () => void;
   onSave: (v: Row) => Promise<void>;
@@ -678,18 +680,27 @@ export function EntityForm({
       };
     }
     if (kind === "nodes") {
+      const hostFreeFor = (proto: NodeProtocol) =>
+        state.hosts.find(
+          (h) =>
+            h.fingerprint &&
+            !state.nodes.some(
+              (n) => n.hostId === h.id && nodeProtocol(n) === proto,
+            ),
+        )?.id || "";
       const initialProtocol: NodeProtocol = row
         ? nodeProtocol(row)
-        : "hysteria2";
+        : defaults?.protocol === "vless-reality"
+          ? "vless-reality"
+          : defaults?.protocol === "hysteria2"
+            ? "hysteria2"
+            : hostFreeFor("hysteria2")
+              ? "hysteria2"
+              : hostFreeFor("vless-reality")
+                ? "vless-reality"
+                : "hysteria2";
       return {
-        hostId:
-          state.hosts.find(
-            (h) =>
-              h.fingerprint &&
-              !state.nodes.some(
-                (n) => n.hostId === h.id && nodeProtocol(n) === initialProtocol,
-              ),
-          )?.id || "",
+        hostId: defaults?.hostId || hostFreeFor(initialProtocol),
         protocol: initialProtocol,
         name: "",
         address: "",
@@ -849,9 +860,7 @@ export function EntityForm({
               {kind === "nodes" && (
                 <>
                   <span className="chip">
-                    {data.protocol === "vless-reality"
-                      ? "VLESS · REALITY"
-                      : "Hysteria 2"}
+                    {data.protocol === "vless-reality" ? "VLESS" : "Hysteria 2"}
                   </span>
                   <span className="chip">{selectedHost}</span>
                   {data.protocol !== "vless-reality" && data.hopping && (
@@ -936,6 +945,7 @@ export function EntityForm({
                 : kind === "nodes"
                   ? {
                       hostId: data.hostId,
+                      protocol: data.protocol || "hysteria2",
                       name: data.name,
                       address: data.address,
                       port: data.port,
@@ -1056,10 +1066,7 @@ export function EntityForm({
                       disabled={!!row}
                       options={[
                         { value: "hysteria2", label: "Hysteria 2" },
-                        {
-                          value: "vless-reality",
-                          label: "VLESS + REALITY + Vision",
-                        },
+                        { value: "vless-reality", label: "VLESS" },
                       ]}
                       onChange={(v) => {
                         const nextProto = v as NodeProtocol;
@@ -1596,7 +1603,7 @@ export function OperationForm({
               {hasDeployOptions && (
                 <Field label={translate("Protocol")}>
                   <p className="field-readonly">
-                    {isVless ? "VLESS + REALITY + Vision" : "Hysteria 2"}
+                    {isVless ? "VLESS" : "Hysteria 2"}
                   </p>
                 </Field>
               )}
@@ -1605,7 +1612,7 @@ export function OperationForm({
               <>
                 <section className="deploy-section">
                   <span className="kpi-label">
-                    {translate("REALITY & TLS")}
+                    {translate("REALITY & VISION")}
                   </span>
                   <Field
                     label={translate("REALITY target domain")}

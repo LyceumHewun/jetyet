@@ -116,6 +116,9 @@ cleanup() {
       rm -rf "$WORK_DIR" >/dev/null 2>&1 || run_root rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
     fi
   fi
+  if [[ -n "${JETYET_REEXEC_TMP:-}" && -f "${JETYET_REEXEC_TMP}" ]]; then
+    rm -f "${JETYET_REEXEC_TMP}" >/dev/null 2>&1 || true
+  fi
   exit "$exit_code"
 }
 
@@ -1763,10 +1766,49 @@ Next steps:
 EOF
 }
 
+reexec_with_latest_upgrade_script() {
+  if [[ "${JETYET_UPGRADE_REEXEC:-0}" == "1" ]]; then
+    return 0
+  fi
+  read_previous_release_target
+  local tmp_script
+  tmp_script=$(mktemp /tmp/jetyet-upgrade.XXXXXX.sh)
+  local raw_url="https://raw.githubusercontent.com/${REPO}/${REF}/deploy/jetyet.sh"
+  info "Fetching latest upgrade script from ${REPO}@${REF}..."
+  if ! download_file "$raw_url" "$tmp_script"; then
+    rm -f "$tmp_script"
+    warn "Could not download updated upgrade script from ${REPO}@${REF}; continuing with local script."
+    return 0
+  fi
+  if ! bash -n "$tmp_script" >/dev/null 2>&1; then
+    rm -f "$tmp_script"
+    fail "Downloaded upgrade script from ${REPO}@${REF} failed syntax verification."
+  fi
+  if [[ -f "$0" ]]; then
+    local cur_sha new_sha
+    cur_sha=$(sha256_file "$0" 2>/dev/null || true)
+    new_sha=$(sha256_file "$tmp_script" 2>/dev/null || true)
+    if [[ -n "$cur_sha" && "$cur_sha" == "$new_sha" ]]; then
+      rm -f "$tmp_script"
+      return 0
+    fi
+  fi
+  local reexec_args=("upgrade" "--repo" "$REPO" "--ref" "$REF")
+  ((WITH_DEPS == 1)) && reexec_args+=("--with-deps")
+  ((SKIP_CHECKSUM == 1)) && reexec_args+=("--insecure-skip-checksum")
+  ((ASSUME_YES == 1)) && reexec_args+=("--yes")
+  [[ -n "$GH_PROXY" ]] && reexec_args+=("--gh-proxy" "$GH_PROXY")
+  info "Re-executing updated upgrade script before dependency checks..."
+  export JETYET_UPGRADE_REEXEC=1
+  export JETYET_REEXEC_TMP="$tmp_script"
+  exec bash "$tmp_script" "${reexec_args[@]}"
+}
+
 cmd_upgrade() {
   ensure_privilege
   detect_platform
   require_base_tools
+  reexec_with_latest_upgrade_script
   acquire_lock
 
   [[ ! -L "$INSTALL_DIR" ]] || fail "${INSTALL_DIR} must be a real directory, not a symlink."
@@ -2018,7 +2060,7 @@ run_interactive_menu() {
 Jetyet Linux Manager (${state_label})
   1) Install / Deploy Jetyet
   2) Upgrade Jetyet
-  3) Upgrade Jetyet + dependencies (Bun, Hysteria 2, mihomo, sing-box)
+  3) Upgrade Jetyet + dependencies (Bun, Hysteria 2, Xray-core, mihomo, sing-box)
   4) Uninstall Jetyet
   5) Status
   0) Exit

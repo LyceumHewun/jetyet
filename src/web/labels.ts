@@ -32,6 +32,7 @@ const operationLabels: Record<string, Message> = {
   "host-state": "VPS service state",
   "node-state": "Node service state",
   kick: "Revoke connections",
+  "xray-sync": "Sync Xray users",
   delete: "Delete remote services",
 };
 
