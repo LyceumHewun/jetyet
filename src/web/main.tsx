@@ -1661,6 +1661,7 @@ function App() {
                                         </div>
                                         {tNodes.length > 1 && tNode && (
                                           <SegmentedControl
+                                            fullWidth
                                             value={tNode.id}
                                             options={tNodes.map(
                                               (tn) =>
@@ -1954,7 +1955,41 @@ function App() {
                               </div>
                               <QuotaBar row={h} />
                               <div className="compact-foot">
-                                {hostNodes.length > 0 ? (
+                                {hostNodes.length === 1 ? (
+                                  (() => {
+                                    const node = hostNodes[0];
+                                    const clients = Object.values(
+                                      node.online || {},
+                                    ).reduce(
+                                      (a: any, b: any) => a + b,
+                                      0,
+                                    ) as number;
+                                    const nTone = nodeTone(node, h);
+                                    const isVless =
+                                      nodeProtocol(node) === "vless-reality";
+                                    return (
+                                      <div className="chip-group">
+                                        <Badge
+                                          tone={node.drift ? "warning" : nTone}
+                                        >
+                                          {node.name}
+                                          {node.drift
+                                            ? ` · ${translate("Drift")}`
+                                            : ` · ${translate("{0} online", clients)}`}
+                                        </Badge>
+                                        {!isVless &&
+                                          (node.version ||
+                                            (node.status &&
+                                              node.status !== "draft")) &&
+                                          node.tlsSecurity !== "pinned" && (
+                                            <Badge tone="warning">
+                                              {translate("Legacy TLS")}
+                                            </Badge>
+                                          )}
+                                      </div>
+                                    );
+                                  })()
+                                ) : hostNodes.length > 1 ? (
                                   <div className="chip-group">
                                     {hostNodes.map((node) => {
                                       const clients = Object.values(
@@ -1966,28 +2001,34 @@ function App() {
                                       const nTone = nodeTone(node, h);
                                       const isVless =
                                         nodeProtocol(node) === "vless-reality";
+                                      const protoShort = isVless
+                                        ? "VLESS"
+                                        : "Hy2";
                                       return (
-                                        <Fragment key={node.id}>
-                                          <Badge
-                                            tone={node.drift ? "warning" : nTone}
-                                          >
-                                            {node.name}
-                                            {node.drift
-                                              ? ` · ${translate("Drift")}`
-                                              : ` · ${translate("{0} online", clients)}`}
-                                          </Badge>
-                                          {!isVless &&
-                                            (node.version ||
-                                              (node.status &&
-                                                node.status !== "draft")) &&
-                                            node.tlsSecurity !== "pinned" && (
-                                              <Badge tone="warning">
-                                                {translate("Legacy TLS")}
-                                              </Badge>
-                                            )}
-                                        </Fragment>
+                                        <Badge
+                                          key={node.id}
+                                          tone={node.drift ? "warning" : nTone}
+                                        >
+                                          {protoShort}
+                                          {node.drift
+                                            ? ` · ${translate("Drift")}`
+                                            : ` · ${clients}`}
+                                        </Badge>
                                       );
                                     })}
+                                    {hostNodes.some(
+                                      (node) =>
+                                        nodeProtocol(node) !==
+                                          "vless-reality" &&
+                                        (node.version ||
+                                          (node.status &&
+                                            node.status !== "draft")) &&
+                                        node.tlsSecurity !== "pinned",
+                                    ) && (
+                                      <Badge tone="warning">
+                                        {translate("Legacy TLS")}
+                                      </Badge>
+                                    )}
                                   </div>
                                 ) : (
                                   <Chip>{translate("No node")}</Chip>

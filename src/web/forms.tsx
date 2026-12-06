@@ -1047,110 +1047,130 @@ export function EntityForm({
                   )}
                 </>
               )}
-              {kind === "nodes" && (
-                <>
-                  <Field
-                    label={translate("Protocol")}
-                    hint={
-                      row
-                        ? translate(
-                            "Protocol cannot be changed after node creation.",
-                          )
-                        : translate(
-                            "Each VPS can host at most one Hysteria 2 node and one VLESS + REALITY + Vision node.",
-                          )
-                    }
-                  >
-                    <Select
-                      value={data.protocol || "hysteria2"}
-                      disabled={!!row}
-                      options={[
-                        { value: "hysteria2", label: "Hysteria 2" },
-                        { value: "vless-reality", label: "VLESS" },
-                      ]}
-                      onChange={(v) => {
-                        const nextProto = v as NodeProtocol;
-                        const currentHostBusy = state.nodes.some(
+              {kind === "nodes" &&
+                (() => {
+                  const availableProtocolsForHost = (hostId: string) =>
+                    (["hysteria2", "vless-reality"] as const).filter(
+                      (proto) =>
+                        !state.nodes.some(
                           (n) =>
-                            n.hostId === data.hostId &&
-                            nodeProtocol(n) === nextProto,
-                        );
-                        const nextHostId = currentHostBusy
-                          ? state.hosts.find(
-                              (h) =>
-                                h.fingerprint &&
-                                !state.nodes.some(
-                                  (n) =>
-                                    n.hostId === h.id &&
-                                    nodeProtocol(n) === nextProto,
-                                ),
-                            )?.id || ""
-                          : data.hostId;
-                        setData({
-                          ...data,
-                          protocol: nextProto,
-                          hostId: nextHostId,
-                          ...(nextProto === "vless-reality"
-                            ? { hopping: "", hopInterval: 30 }
-                            : {}),
-                        });
-                      }}
-                    />
-                  </Field>
-                  <Field label="VPS">
-                    <Select
-                      value={data.hostId}
-                      disabled={!!row}
-                      placeholder={translate("Select trusted VPS")}
-                      options={state.hosts
-                        .filter(
-                          (h) =>
-                            h.fingerprint &&
-                            (h.id === data.hostId ||
-                              !state.nodes.some(
-                                (n) =>
-                                  n.hostId === h.id &&
-                                  nodeProtocol(n) ===
-                                    (data.protocol || "hysteria2"),
-                              )),
-                        )
-                        .map((h) => ({ value: h.id, label: h.name }))}
-                      onChange={(v) => set("hostId", v)}
-                    />
-                  </Field>
-                  {input("address", translate("Advertised IP / domain"))}
-                  {input(
-                    "port",
-                    data.protocol === "vless-reality"
-                      ? translate("TCP listen port")
-                      : translate("UDP listen port"),
-                    "number",
-                    undefined,
-                    {
-                      min: 1,
-                      max: 65535,
-                      step: 1,
-                    },
-                  )}
-                  {data.protocol !== "vless-reality" && (
+                            n.hostId === hostId && nodeProtocol(n) === proto,
+                        ),
+                    );
+                  const selectableHosts = state.hosts.filter(
+                    (h) =>
+                      h.fingerprint &&
+                      (h.id === data.hostId ||
+                        availableProtocolsForHost(h.id).length > 0),
+                  );
+                  const protoOptions = row
+                    ? [
+                        {
+                          value: nodeProtocol(row),
+                          label:
+                            nodeProtocol(row) === "vless-reality"
+                              ? "VLESS"
+                              : "Hysteria 2",
+                        },
+                      ]
+                    : (data.hostId
+                        ? availableProtocolsForHost(data.hostId)
+                        : (["hysteria2", "vless-reality"] as const)
+                      ).map((proto) => ({
+                        value: proto,
+                        label: proto === "vless-reality" ? "VLESS" : "Hysteria 2",
+                      }));
+                  return (
                     <>
+                      <Field label="VPS">
+                        <Select
+                          value={data.hostId}
+                          disabled={!!row}
+                          placeholder={translate("Select trusted VPS")}
+                          options={selectableHosts.map((h) => ({
+                            value: h.id,
+                            label: h.name,
+                          }))}
+                          onChange={(nextHostId) => {
+                            const free = availableProtocolsForHost(nextHostId);
+                            const currentProto = (data.protocol ||
+                              "hysteria2") as NodeProtocol;
+                            const nextProto = free.includes(currentProto)
+                              ? currentProto
+                              : free[0] || currentProto;
+                            setData({
+                              ...data,
+                              hostId: nextHostId,
+                              protocol: nextProto,
+                              ...(nextProto === "vless-reality"
+                                ? { hopping: "", hopInterval: 30 }
+                                : {}),
+                            });
+                          }}
+                        />
+                      </Field>
+                      <Field
+                        label={translate("Protocol")}
+                        hint={
+                          row
+                            ? translate(
+                                "Protocol cannot be changed after node creation.",
+                              )
+                            : translate(
+                                "Each VPS can host at most one Hysteria 2 node and one VLESS + REALITY + Vision node.",
+                              )
+                        }
+                      >
+                        <Select
+                          value={data.protocol || "hysteria2"}
+                          disabled={!!row || protoOptions.length <= 1}
+                          options={protoOptions}
+                          onChange={(v) => {
+                            const nextProto = v as NodeProtocol;
+                            setData({
+                              ...data,
+                              protocol: nextProto,
+                              ...(nextProto === "vless-reality"
+                                ? { hopping: "", hopInterval: 30 }
+                                : {}),
+                            });
+                          }}
+                        />
+                      </Field>
+                      {input("address", translate("Advertised IP / domain"))}
                       {input(
-                        "hopping",
-                        translate("Hopping range"),
-                        "text",
-                        "e.g. 20000-50000",
-                      )}
-                      {input(
-                        "hopInterval",
-                        translate("Hop interval (sec)"),
+                        "port",
+                        data.protocol === "vless-reality"
+                          ? translate("TCP listen port")
+                          : translate("UDP listen port"),
                         "number",
                         undefined,
-                        { min: 5, step: 1 },
+                        {
+                          min: 1,
+                          max: 65535,
+                          step: 1,
+                        },
+                      )}
+                      {data.protocol !== "vless-reality" && (
+                        <>
+                          {input(
+                            "hopping",
+                            translate("Hopping range"),
+                            "text",
+                            "e.g. 20000-50000",
+                          )}
+                          {input(
+                            "hopInterval",
+                            translate("Hop interval (sec)"),
+                            "number",
+                            undefined,
+                            { min: 5, step: 1 },
+                          )}
+                        </>
                       )}
                     </>
-                  )}
-                </>
-              )}
+                  );
+                })()}
               {kind === "users" && (
                 <>
                   {input(
