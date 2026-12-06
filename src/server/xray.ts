@@ -155,6 +155,11 @@ export function xrayConfigObject(
             privateKey: secret.realityPrivateKey,
             shortIds: [secret.realityShortId],
           },
+          sockopt: {
+            tcpFastOpen: true,
+            tcpNoDelay: true,
+            tcpKeepAliveIdle: 300,
+          },
         },
         sniffing: {
           enabled: true,
@@ -163,7 +168,17 @@ export function xrayConfigObject(
       },
     ],
     outbounds: [
-      { tag: "direct", protocol: "freedom" },
+      {
+        tag: "direct",
+        protocol: "freedom",
+        streamSettings: {
+          sockopt: {
+            tcpFastOpen: true,
+            tcpNoDelay: true,
+            tcpKeepAliveIdle: 300,
+          },
+        },
+      },
       { tag: "blocked", protocol: "blackhole" },
     ],
     routing: {
