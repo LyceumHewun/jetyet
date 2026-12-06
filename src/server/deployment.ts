@@ -7,13 +7,22 @@ import {
   MIN_PINNED_TLS_VERSION,
   compareHysteriaVersion,
   deploymentOptionsSchema,
+  nodeProtocol,
   type DeploymentOptions,
   type DeploymentOptionsInput,
+  type HysteriaDeploymentOptions,
 } from "../shared/schemas";
 import { digest } from "./crypto";
 import type { Entity, Store } from "./db";
 import { adaptiveTuningScript } from "./deployment-tuning";
 import { quote } from "./ssh";
+import {
+  redactedXrayConfig,
+  vlessNodeDeploymentOptions,
+  xrayBaseConfigJson,
+  xrayDeploymentScript,
+  xrayRemoveScript,
+} from "./xray";
 
 export const echKeysParserPy = `def parse_ech_keys_file(path):
  try:
@@ -70,6 +79,9 @@ export const echKeysParserPy = `def parse_ech_keys_file(path):
   return None`;
 
 export function nodeDeploymentOptions(node: Entity): DeploymentOptions {
+  if (nodeProtocol(node) === "vless-reality") {
+    return vlessNodeDeploymentOptions(node);
+  }
   const tlsSecurity = node.tlsSecurity === "pinned" ? "pinned" : "legacy";
   const ech = tlsSecurity === "pinned" && node.ech === true;
   return {
@@ -94,6 +106,24 @@ export function nodeDeploymentOptions(node: Entity): DeploymentOptions {
 
 export function nodeVerifiedRevision(s: Store, n: Entity, host: Entity) {
   const options = nodeDeploymentOptions(n);
+  if (options.protocol === "vless-reality") {
+    return digest(
+      JSON.stringify([
+        options.realityTarget
+          ? xrayBaseConfigJson(s, n, options.realityTarget)
+          : "",
+        options,
+        n.address,
+        n.port,
+        host.fingerprint ?? "",
+        n.version ?? "",
+        n.configHash ?? "",
+        n.deploymentId ?? "",
+        n.realityPublicKey ?? "",
+        n.realityShortId ?? "",
+      ]),
+    );
+  }
   return digest(
     JSON.stringify([
       serverConfig(s, n, options),
@@ -115,6 +145,11 @@ export function validateDeploymentVersion(
   rawOptions: DeploymentOptionsInput,
 ) {
   const options = deploymentOptionsSchema.parse(rawOptions);
+  if (options.protocol === "vless-reality") {
+    if (!/^v\d+\.\d+\.\d+$/.test(version))
+      throw Error("Specify an explicit Xray-core version");
+    return;
+  }
   if (!/^v2\.\d+\.\d+$/.test(version))
     throw Error("Specify an explicit Hysteria 2 version");
   if (options.ech && options.tlsSecurity !== "pinned")
@@ -139,6 +174,13 @@ export function serverConfig(
   rawOptions: DeploymentOptionsInput = nodeDeploymentOptions(n),
 ) {
   const options = deploymentOptionsSchema.parse(rawOptions);
+  if (options.protocol === "vless-reality") {
+    return xrayBaseConfigJson(
+      s,
+      n,
+      options.realityTarget || "__AUTO_TARGET__",
+    );
+  }
   const secret = s.secrets(n.id);
   return YAML.stringify({
     listen: ":" + n.port,
@@ -161,7 +203,8 @@ export function serverConfig(
       : {}),
   });
 }
-export function redactedConfig(text: string) {
+export function redactedConfig(text: string, protocol = "hysteria2") {
+  if (protocol === "vless-reality") return redactedXrayConfig(text);
   const value = YAML.parse(text, { maxAliasCount: 100 });
   function visit(v: any): any {
     if (Array.isArray(v)) return v.map(visit);
@@ -186,7 +229,13 @@ export function deploymentScript(
   rawOptions: DeploymentOptionsInput = nodeDeploymentOptions(n),
 ) {
   const options = deploymentOptionsSchema.parse(rawOptions);
+  if (options.protocol === "vless-reality") {
+    return xrayDeploymentScript(s, n, version, reapply, options);
+  }
   const previousOptions = nodeDeploymentOptions(n);
+  if (previousOptions.protocol !== "hysteria2") {
+    throw Error("Node protocol mismatch");
+  }
   validateDeploymentVersion(version, options);
   const config = serverConfig(s, n, options),
     desiredHash = digest(config),
@@ -328,7 +377,7 @@ ${remove}
 EOF
 `;
 }
-function certificateStep(n: Entity, options: DeploymentOptions) {
+function certificateStep(n: Entity, options: HysteriaDeploymentOptions) {
   if (options.tlsSecurity === "pinned") {
     const cn = options.sni.length <= 64 ? options.sni : "jetyet-node";
     const checkSan =
@@ -347,7 +396,7 @@ fi`;
   mv /etc/jetyet/server.crt.next /etc/jetyet/server.crt
 fi`;
 }
-function echStep(options: DeploymentOptions) {
+function echStep(options: HysteriaDeploymentOptions) {
   if (!options.ech) {
     return "rm -f /etc/jetyet/ech.pem /etc/jetyet/ech.pem.next";
   }
@@ -505,7 +554,8 @@ if started:
 print(json.dumps(result))
 PY
 `;
-export function removeScript(nodeId: string) {
+export function removeScript(nodeId: string, protocol = "hysteria2") {
+  if (protocol === "vless-reality") return xrayRemoveScript(nodeId);
   return `set -euo pipefail
 exec 9>/run/jetyet-operation.lock
 flock -w 15 9

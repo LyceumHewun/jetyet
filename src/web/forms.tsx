@@ -5,12 +5,19 @@ import {
 import {
   DEFAULT_ECH_PUBLIC_NAME,
   DEFAULT_HYSTERIA_VERSION,
+  DEFAULT_REALITY_CANDIDATES,
+  DEFAULT_REALITY_FINGERPRINT,
   DEFAULT_TLS_SNI,
+  DEFAULT_XRAY_VERSION,
   MIN_BBR_VERSION,
   MIN_ECH_VERSION,
   MIN_PINNED_TLS_VERSION,
+  REALITY_FINGERPRINTS,
   compareHysteriaVersion,
   isValidDnsName,
+  nodeProtocol,
+  type NodeProtocol,
+  type RealityFingerprint,
   type TlsSecurityMode,
 } from "../shared/tls";
 import { asUiError, type UiError, localizeError, t as translate } from "./i18n";
@@ -671,12 +678,19 @@ export function EntityForm({
       };
     }
     if (kind === "nodes") {
+      const initialProtocol: NodeProtocol = row
+        ? nodeProtocol(row)
+        : "hysteria2";
       return {
         hostId:
           state.hosts.find(
             (h) =>
-              h.fingerprint && !state.nodes.some((n) => n.hostId === h.id),
+              h.fingerprint &&
+              !state.nodes.some(
+                (n) => n.hostId === h.id && nodeProtocol(n) === initialProtocol,
+              ),
           )?.id || "",
+        protocol: initialProtocol,
         name: "",
         address: "",
         port: 443,
@@ -834,8 +848,13 @@ export function EntityForm({
               )}
               {kind === "nodes" && (
                 <>
+                  <span className="chip">
+                    {data.protocol === "vless-reality"
+                      ? "VLESS · REALITY"
+                      : "Hysteria 2"}
+                  </span>
                   <span className="chip">{selectedHost}</span>
-                  {data.hopping && (
+                  {data.protocol !== "vless-reality" && data.hopping && (
                     <span className="chip mono">UDP {data.hopping}</span>
                   )}
                 </>
@@ -859,9 +878,13 @@ export function EntityForm({
           </div>
           {kind === "nodes" && (
             <div className="form-note">
-              {translate(
-                "Native Hysteria 2 · self-signed cert with forced SNI & pinSHA256. Network changes require a reapply operation.",
-              )}
+              {data.protocol === "vless-reality"
+                ? translate(
+                    "Native Xray-core VLESS + REALITY + Vision · TCP 443 coexists with Hysteria 2 UDP 443. Network changes require a reapply operation.",
+                  )
+                : translate(
+                    "Native Hysteria 2 · self-signed cert with forced SNI & pinSHA256. Network changes require a reapply operation.",
+                  )}
             </div>
           )}
         </aside>
@@ -1016,6 +1039,57 @@ export function EntityForm({
               )}
               {kind === "nodes" && (
                 <>
+                  <Field
+                    label={translate("Protocol")}
+                    hint={
+                      row
+                        ? translate(
+                            "Protocol cannot be changed after node creation.",
+                          )
+                        : translate(
+                            "Each VPS can host at most one Hysteria 2 node and one VLESS + REALITY + Vision node.",
+                          )
+                    }
+                  >
+                    <Select
+                      value={data.protocol || "hysteria2"}
+                      disabled={!!row}
+                      options={[
+                        { value: "hysteria2", label: "Hysteria 2" },
+                        {
+                          value: "vless-reality",
+                          label: "VLESS + REALITY + Vision",
+                        },
+                      ]}
+                      onChange={(v) => {
+                        const nextProto = v as NodeProtocol;
+                        const currentHostBusy = state.nodes.some(
+                          (n) =>
+                            n.hostId === data.hostId &&
+                            nodeProtocol(n) === nextProto,
+                        );
+                        const nextHostId = currentHostBusy
+                          ? state.hosts.find(
+                              (h) =>
+                                h.fingerprint &&
+                                !state.nodes.some(
+                                  (n) =>
+                                    n.hostId === h.id &&
+                                    nodeProtocol(n) === nextProto,
+                                ),
+                            )?.id || ""
+                          : data.hostId;
+                        setData({
+                          ...data,
+                          protocol: nextProto,
+                          hostId: nextHostId,
+                          ...(nextProto === "vless-reality"
+                            ? { hopping: "", hopInterval: 30 }
+                            : {}),
+                        });
+                      }}
+                    />
+                  </Field>
                   <Field label="VPS">
                     <Select
                       value={data.hostId}
@@ -1026,7 +1100,12 @@ export function EntityForm({
                           (h) =>
                             h.fingerprint &&
                             (h.id === data.hostId ||
-                              !state.nodes.some((n) => n.hostId === h.id)),
+                              !state.nodes.some(
+                                (n) =>
+                                  n.hostId === h.id &&
+                                  nodeProtocol(n) ===
+                                    (data.protocol || "hysteria2"),
+                              )),
                         )
                         .map((h) => ({ value: h.id, label: h.name }))}
                       onChange={(v) => set("hostId", v)}
@@ -1035,7 +1114,9 @@ export function EntityForm({
                   {input("address", translate("Advertised IP / domain"))}
                   {input(
                     "port",
-                    translate("UDP listen port"),
+                    data.protocol === "vless-reality"
+                      ? translate("TCP listen port")
+                      : translate("UDP listen port"),
                     "number",
                     undefined,
                     {
@@ -1044,18 +1125,22 @@ export function EntityForm({
                       step: 1,
                     },
                   )}
-                  {input(
-                    "hopping",
-                    translate("Hopping range"),
-                    "text",
-                    "e.g. 20000-50000",
-                  )}
-                  {input(
-                    "hopInterval",
-                    translate("Hop interval (sec)"),
-                    "number",
-                    undefined,
-                    { min: 5, step: 1 },
+                  {data.protocol !== "vless-reality" && (
+                    <>
+                      {input(
+                        "hopping",
+                        translate("Hopping range"),
+                        "text",
+                        "e.g. 20000-50000",
+                      )}
+                      {input(
+                        "hopInterval",
+                        translate("Hop interval (sec)"),
+                        "number",
+                        undefined,
+                        { min: 5, step: 1 },
+                      )}
+                    </>
                   )}
                 </>
               )}
@@ -1215,16 +1300,24 @@ export function EntityForm({
   );
 }
 
-export type NodeOperationPayload = {
-  version: string;
-  protocol: "hysteria2";
-  tuning: boolean;
-  congestion: "brutal" | "bbr";
-  tlsSecurity: TlsSecurityMode;
-  sni: string;
-  ech: boolean;
-  echPublicName: string;
-};
+export type NodeOperationPayload =
+  | {
+      version: string;
+      protocol: "hysteria2";
+      tuning: boolean;
+      congestion: "brutal" | "bbr";
+      tlsSecurity: TlsSecurityMode;
+      sni: string;
+      ech: boolean;
+      echPublicName: string;
+    }
+  | {
+      version: string;
+      protocol: "vless-reality";
+      tuning: boolean;
+      realityTarget: string;
+      fingerprint: RealityFingerprint;
+    };
 
 export function OperationForm({
   node,
@@ -1237,6 +1330,7 @@ export function OperationForm({
   onClose: () => void;
   onSubmit: (payload: NodeOperationPayload) => Promise<void>;
 }) {
+  const isVless = nodeProtocol(node) === "vless-reality";
   const hasDeployOptions =
     kind === "deploy" || kind === "command" || kind === "upgrade";
   const isVerified = node.status
@@ -1244,11 +1338,17 @@ export function OperationForm({
     : Boolean(node.version);
   const currentTlsSecurity: TlsSecurityMode =
     isVerified && node.tlsSecurity === "pinned" ? "pinned" : "legacy";
-  const defaultVersion =
-    kind === "upgrade" &&
-    node.version &&
-    /^v2\.\d+\.\d+$/.test(node.version) &&
-    compareHysteriaVersion(node.version, DEFAULT_HYSTERIA_VERSION) < 0
+  const defaultVersion = isVless
+    ? kind === "upgrade" &&
+      node.version &&
+      /^v\d+\.\d+\.\d+$/.test(node.version) &&
+      compareHysteriaVersion(node.version, DEFAULT_XRAY_VERSION) < 0
+      ? DEFAULT_XRAY_VERSION
+      : node.version || DEFAULT_XRAY_VERSION
+    : kind === "upgrade" &&
+        node.version &&
+        /^v2\.\d+\.\d+$/.test(node.version) &&
+        compareHysteriaVersion(node.version, DEFAULT_HYSTERIA_VERSION) < 0
       ? DEFAULT_HYSTERIA_VERSION
       : node.version || DEFAULT_HYSTERIA_VERSION;
   const [version, setVersion] = useState(defaultVersion),
@@ -1272,6 +1372,18 @@ export function OperationForm({
         ? node.echPublicName
         : "",
     ),
+    [realityTarget, setRealityTarget] = useState<string>(
+      isVerified && typeof node.realityTarget === "string"
+        ? node.realityTarget
+        : "",
+    ),
+    [fingerprint, setFingerprint] = useState<RealityFingerprint>(
+      isVerified &&
+        typeof node.fingerprint === "string" &&
+        (REALITY_FINGERPRINTS as readonly string[]).includes(node.fingerprint)
+        ? (node.fingerprint as RealityFingerprint)
+        : DEFAULT_REALITY_FINGERPRINT,
+    ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<UiError>("");
   const versionId = useId();
@@ -1284,23 +1396,34 @@ export function OperationForm({
   const sniHintId = useId();
   const echPublicNameId = useId();
   const echPublicNameHintId = useId();
+  const realityTargetId = useId();
+  const realityTargetHintId = useId();
+  const fingerprintId = useId();
+  const fingerprintHintId = useId();
   const effectiveTlsSecurity = hasDeployOptions
     ? tlsSecurity
     : currentTlsSecurity;
   const effectiveEch = effectiveTlsSecurity === "pinned" && ech;
-  const versionHints = [
-    hasDeployOptions || effectiveTlsSecurity === "pinned"
-      ? translate("Forced SNI + pinSHA256 requires Hysteria 2 v2.6.4 or later.")
-      : "",
-    hasDeployOptions || congestion === "bbr"
-      ? translate("BBR requires Hysteria 2 v2.8.0 or later.")
-      : "",
-    hasDeployOptions || effectiveEch
-      ? translate("ECH requires Hysteria 2 v2.12.3 or later.")
-      : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const versionHints = isVless
+    ? translate(
+        "Explicit Xray-core release version (e.g. {0}).",
+        DEFAULT_XRAY_VERSION,
+      )
+    : [
+        hasDeployOptions || effectiveTlsSecurity === "pinned"
+          ? translate(
+              "Forced SNI + pinSHA256 requires Hysteria 2 v2.6.4 or later.",
+            )
+          : "",
+        hasDeployOptions || congestion === "bbr"
+          ? translate("BBR requires Hysteria 2 v2.8.0 or later.")
+          : "",
+        hasDeployOptions || effectiveEch
+          ? translate("ECH requires Hysteria 2 v2.12.3 or later.")
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
   const resolvedSni =
     effectiveTlsSecurity === "pinned"
       ? sni.trim().toLowerCase() || DEFAULT_TLS_SNI
@@ -1319,13 +1442,23 @@ export function OperationForm({
         node.echPublicName.trim().toLowerCase()) ||
       DEFAULT_ECH_PUBLIC_NAME
     : "";
-  const tlsInvalidatesCachedProfiles =
-    hasDeployOptions &&
-    isVerified &&
-    (effectiveTlsSecurity !== currentTlsSecurity ||
-      resolvedSni !== currentSni ||
-      effectiveEch !== currentEch ||
-      resolvedEchPublicName !== currentEchPublicName);
+  const tlsInvalidatesCachedProfiles = isVless
+    ? hasDeployOptions &&
+      isVerified &&
+      (realityTarget.trim().toLowerCase() !==
+        (typeof node.realityTarget === "string"
+          ? node.realityTarget.trim().toLowerCase()
+          : "") ||
+        fingerprint !==
+          (typeof node.fingerprint === "string"
+            ? node.fingerprint
+            : DEFAULT_REALITY_FINGERPRINT))
+    : hasDeployOptions &&
+      isVerified &&
+      (effectiveTlsSecurity !== currentTlsSecurity ||
+        resolvedSni !== currentSni ||
+        effectiveEch !== currentEch ||
+        resolvedEchPublicName !== currentEchPublicName);
 
   return (
     <Modal
@@ -1340,6 +1473,29 @@ export function OperationForm({
         onSubmit={(e) => {
           e.preventDefault();
           const trimmedVersion = version.trim();
+          if (isVless) {
+            const nextTarget = realityTarget.trim().toLowerCase();
+            if (!/^v\d+\.\d+\.\d+$/.test(trimmedVersion)) {
+              setError("Specify an explicit Xray-core version");
+              return;
+            }
+            if (nextTarget && !isValidDnsName(nextTarget)) {
+              setError("Enter a valid domain name");
+              return;
+            }
+            setBusy(true);
+            setError("");
+            onSubmit({
+              version: trimmedVersion,
+              protocol: "vless-reality",
+              tuning,
+              realityTarget: nextTarget,
+              fingerprint,
+            })
+              .catch((e) => setError(asUiError(e)))
+              .finally(() => setBusy(false));
+            return;
+          }
           const nextSni =
             effectiveTlsSecurity === "pinned" ? sni.trim().toLowerCase() : "";
           const nextEch = effectiveTlsSecurity === "pinned" && ech;
@@ -1406,7 +1562,11 @@ export function OperationForm({
           <div className="deploy-options">
             <div className={hasDeployOptions ? "deploy-row" : undefined}>
               <Field
-                label={translate("Target Hysteria 2 version")}
+                label={
+                  isVless
+                    ? translate("Target Xray-core version")
+                    : translate("Target Hysteria 2 version")
+                }
                 htmlFor={versionId}
                 hint={versionHints || undefined}
                 hintId={versionHintId}
@@ -1416,7 +1576,7 @@ export function OperationForm({
                   className="mono"
                   value={version}
                   required
-                  pattern="v2\.\d+\.\d+"
+                  pattern={isVless ? "v\\d+\\.\\d+\\.\\d+" : "v2\\.\\d+\\.\\d+"}
                   aria-describedby={versionHints ? versionHintId : undefined}
                   autoFocus
                   autoCorrect="off"
@@ -1429,15 +1589,84 @@ export function OperationForm({
                 />
               </Field>
               {hasDeployOptions && (
-                <Field
-                  label={translate("Protocol")}
-                  hint={translate("Only Hysteria 2 is supported.")}
-                >
-                  <p className="field-readonly">Hysteria 2</p>
+                <Field label={translate("Protocol")}>
+                  <p className="field-readonly">
+                    {isVless ? "VLESS + REALITY + Vision" : "Hysteria 2"}
+                  </p>
                 </Field>
               )}
             </div>
-            {hasDeployOptions && (
+            {hasDeployOptions && isVless && (
+              <>
+                <section className="deploy-section">
+                  <span className="kpi-label">
+                    {translate("REALITY & TLS")}
+                  </span>
+                  <Field
+                    label={translate("REALITY target domain")}
+                    htmlFor={realityTargetId}
+                    hint={translate(
+                      "Optional. Leave blank to auto-select the lowest-latency reachable default target from the VPS ({0}).",
+                      DEFAULT_REALITY_CANDIDATES.join(", "),
+                    )}
+                    hintId={realityTargetHintId}
+                  >
+                    <Input
+                      id={realityTargetId}
+                      className="mono"
+                      value={realityTarget}
+                      placeholder={translate("Auto-select lowest latency")}
+                      aria-describedby={realityTargetHintId}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => {
+                        setRealityTarget(e.target.value);
+                        if (error) setError("");
+                      }}
+                    />
+                  </Field>
+                  <Field
+                    label={translate("Client uTLS fingerprint")}
+                    htmlFor={fingerprintId}
+                    hint={translate(
+                      "TLS client fingerprint published to subscriptions.",
+                    )}
+                    hintId={fingerprintHintId}
+                  >
+                    <Select
+                      id={fingerprintId}
+                      aria-describedby={fingerprintHintId}
+                      value={fingerprint}
+                      options={REALITY_FINGERPRINTS.map((fp) => ({
+                        value: fp,
+                        label: fp,
+                      }))}
+                      onChange={(v) => {
+                        setFingerprint(v as RealityFingerprint);
+                        if (error) setError("");
+                      }}
+                    />
+                  </Field>
+                </section>
+                <section className="deploy-section">
+                  <span className="kpi-label">
+                    {translate("TRANSPORT & TUNING")}
+                  </span>
+                  <Field
+                    label={translate("Adaptive performance tuning")}
+                    hint={translate(
+                      "Optional and off by default. May enable kernel TCP BBR, raise TCP buffers, and add swap on low-memory VPS when host conditions allow.",
+                    )}
+                  >
+                    <Checkbox checked={tuning} onChange={setTuning}>
+                      {translate("Enable adaptive performance tuning")}
+                    </Checkbox>
+                  </Field>
+                </section>
+              </>
+            )}
+            {hasDeployOptions && !isVless && (
               <>
                 <section className="deploy-section">
                   <span className="kpi-label">
@@ -1591,13 +1820,17 @@ export function OperationForm({
           </div>
           {tlsInvalidatesCachedProfiles && (
             <p className="form-note warning">
-              {kind === "command"
+              {isVless
                 ? translate(
-                    "Changing TLS mode, SNI, or ECH updates server certificates or ECH keys. After running the command and detecting the installation, subscribers must refresh their subscription.",
+                    "Changing REALITY target or uTLS fingerprint requires subscribers to refresh their subscription after the verified settings are published.",
                   )
-                : translate(
-                    "Changing TLS mode, SNI, or ECH updates server certificates or ECH keys. Subscribers must refresh their subscription after the verified settings are published.",
-                  )}
+                : kind === "command"
+                  ? translate(
+                      "Changing TLS mode, SNI, or ECH updates server certificates or ECH keys. After running the command and detecting the installation, subscribers must refresh their subscription.",
+                    )
+                  : translate(
+                      "Changing TLS mode, SNI, or ECH updates server certificates or ECH keys. Subscribers must refresh their subscription after the verified settings are published.",
+                    )}
             </p>
           )}
           {kind === "reapply" && (

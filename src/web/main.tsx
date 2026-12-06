@@ -82,6 +82,8 @@ import {
 import {
   DEFAULT_ECH_PUBLIC_NAME,
   DEFAULT_TLS_SNI,
+  DEFAULT_XRAY_VERSION,
+  nodeProtocol,
 } from "../shared/tls";
 import {
   Correction,
@@ -514,6 +516,9 @@ function App() {
   const verifyingHost = useRef(false);
   const gridCols = useGridColumns();
   const [consoleView, setConsoleView] = useState(readConsoleView);
+  const [selectedHostNode, setSelectedHostNode] = useState<
+    Record<string, string>
+  >({});
   const { tab, expandedHost, expandedUser } = consoleView;
   const setTab = (tab: ConsoleView["tab"]) =>
     setConsoleView((view) => ({ ...view, tab }));
@@ -764,14 +769,23 @@ function App() {
             setModal(() => (
               <DeployCommandModal
                 nodeName={n.name}
+                protocol={payload.protocol}
                 command={result.command || ""}
                 expiresAt={result.expiresAt || ""}
-                congestion={payload.congestion}
                 tuning={payload.tuning}
-                tlsSecurity={payload.tlsSecurity}
-                sni={payload.sni || DEFAULT_TLS_SNI}
-                ech={payload.ech}
-                echPublicName={payload.echPublicName || DEFAULT_ECH_PUBLIC_NAME}
+                {...(payload.protocol === "vless-reality"
+                  ? {
+                      realityTarget: payload.realityTarget,
+                      fingerprint: payload.fingerprint,
+                    }
+                  : {
+                      congestion: payload.congestion,
+                      tlsSecurity: payload.tlsSecurity,
+                      sni: payload.sni || DEFAULT_TLS_SNI,
+                      ech: payload.ech,
+                      echPublicName:
+                        payload.echPublicName || DEFAULT_ECH_PUBLIC_NAME,
+                    })}
                 onDetect={() => {
                   setModal(null);
                   act(`nodes/${n.id}/operation`, { kind: "detect" });
@@ -1332,28 +1346,20 @@ function App() {
                         const isActive = expandedHost === h.id;
                         const toggleExpand = () =>
                           setExpandedHost(isActive ? null : h.id);
-                        const node = state.nodes.find((n) => n.hostId === h.id);
-                        const clients = node
-                          ? (Object.values(node.online || {}).reduce(
-                              (a: any, b: any) => a + b,
-                              0,
-                            ) as number)
-                          : 0;
-                        const nTone = node ? nodeTone(node, h) : "neutral";
+                        const hostNodes = state.nodes.filter(
+                          (n) => n.hostId === h.id,
+                        );
 
                         const renderExpanded = (target: Row) => {
-                          const tNode = state.nodes.find(
+                          const tNodes = state.nodes.filter(
                             (n) => n.hostId === target.id,
                           );
-                          const tClients = tNode
-                            ? (Object.values(tNode.online || {}).reduce(
-                                (a: any, b: any) => a + b,
-                                0,
-                              ) as number)
-                            : 0;
-                          const tTone = tNode
-                            ? nodeTone(tNode, target)
-                            : "neutral";
+                          const tNode =
+                            tNodes.find(
+                              (n) => n.id === selectedHostNode[target.id],
+                            ) ?? tNodes[0];
+                          const tIsVless =
+                            tNode && nodeProtocol(tNode) === "vless-reality";
                           const hostActions: [string, () => void][] = [
                             [
                               translate("Edit VPS"),
@@ -1525,12 +1531,26 @@ function App() {
                                             {translate("Stale data")}
                                           </Badge>
                                         )}
-                                        {tNode && (
-                                          <Badge tone={tTone}>
-                                            {tNode.name} {tNode.version || ""} ·{" "}
-                                            {translate("{0} online", tClients)}
-                                          </Badge>
-                                        )}
+                                        {tNodes.map((tn) => {
+                                          const tnClients = Object.values(
+                                            tn.online || {},
+                                          ).reduce(
+                                            (a: any, b: any) => a + b,
+                                            0,
+                                          ) as number;
+                                          return (
+                                            <Badge
+                                              key={tn.id}
+                                              tone={nodeTone(tn, target)}
+                                            >
+                                              {tn.name} {tn.version || ""} ·{" "}
+                                              {translate(
+                                                "{0} online",
+                                                tnClients,
+                                              )}
+                                            </Badge>
+                                          );
+                                        })}
                                       </div>
                                       <div className="expanded-head-right">
                                         <SegmentedControl
@@ -1563,13 +1583,36 @@ function App() {
                                         <div className="expanded-actions-head">
                                           <span className="kpi-label">
                                             {tNode
-                                              ? translate("HYSTERIA 2 NODE")
+                                              ? tIsVless
+                                                ? translate("VLESS REALITY NODE")
+                                                : translate("HYSTERIA 2 NODE")
                                               : translate("QUICK ACTIONS")}
                                           </span>
                                           {tNode && (
                                             <Actions items={nodeActions} />
                                           )}
                                         </div>
+                                        {tNodes.length > 1 && tNode && (
+                                          <SegmentedControl
+                                            value={tNode.id}
+                                            options={tNodes.map(
+                                              (tn) =>
+                                                [
+                                                  tn.id,
+                                                  nodeProtocol(tn) ===
+                                                  "vless-reality"
+                                                    ? "VLESS · REALITY"
+                                                    : "Hysteria 2",
+                                                ] as [string, string],
+                                            )}
+                                            onChange={(id) =>
+                                              setSelectedHostNode((prev) => ({
+                                                ...prev,
+                                                [target.id]: id,
+                                              }))
+                                            }
+                                          />
+                                        )}
                                         {tNode && (
                                           <ScrollArea
                                             axis="y"
@@ -1588,57 +1631,88 @@ function App() {
                                                     ? translate("Probe stale")
                                                     : probeLabel(tNode.probe)}
                                                 </Chip>
-                                                {tNode.hopping && (
-                                                  <Chip mono>
-                                                    UDP {tNode.hopping}
-                                                  </Chip>
-                                                )}
-                                                {(tNode.version ||
-                                                  (tNode.status &&
-                                                    tNode.status !==
-                                                      "draft")) &&
-                                                  tNode.congestion && (
-                                                    <Chip>
-                                                      {tNode.congestion ===
-                                                      "bbr"
-                                                        ? "BBR"
-                                                        : "Brutal"}
-                                                    </Chip>
-                                                  )}
-                                                {(tNode.version ||
-                                                  (tNode.status &&
-                                                    tNode.status !==
-                                                      "draft")) &&
-                                                  tNode.tuning && (
-                                                    <Chip>
-                                                      {translate(
-                                                        "Adaptive tuning",
-                                                      )}
-                                                    </Chip>
-                                                  )}
-                                                {(tNode.version ||
-                                                  (tNode.status &&
-                                                    tNode.status !==
-                                                      "draft")) &&
-                                                  (tNode.tlsSecurity ===
-                                                  "pinned" ? (
-                                                    <>
+                                                {tIsVless ? (
+                                                  <>
+                                                    <Chip>VLESS · REALITY</Chip>
+                                                    {tNode.realityTarget && (
                                                       <Chip mono>
-                                                        pinSHA256 ·{" "}
-                                                        {tNode.sni ||
-                                                          DEFAULT_TLS_SNI}
+                                                        {tNode.realityTarget}
                                                       </Chip>
-                                                      {tNode.ech && (
-                                                        <Chip className="accent-chip">
-                                                          ECH
+                                                    )}
+                                                    {tNode.fingerprint && (
+                                                      <Chip>
+                                                        {tNode.fingerprint}
+                                                      </Chip>
+                                                    )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      tNode.tuning && (
+                                                        <Chip>
+                                                          {translate(
+                                                            "Adaptive tuning",
+                                                          )}
                                                         </Chip>
                                                       )}
-                                                    </>
-                                                  ) : (
-                                                    <Badge tone="warning">
-                                                      {translate("Legacy TLS")}
-                                                    </Badge>
-                                                  ))}
+                                                  </>
+                                                ) : (
+                                                  <>
+                                                    {tNode.hopping && (
+                                                      <Chip mono>
+                                                        UDP {tNode.hopping}
+                                                      </Chip>
+                                                    )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      tNode.congestion && (
+                                                        <Chip>
+                                                          {tNode.congestion ===
+                                                          "bbr"
+                                                            ? "BBR"
+                                                            : "Brutal"}
+                                                        </Chip>
+                                                      )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      tNode.tuning && (
+                                                        <Chip>
+                                                          {translate(
+                                                            "Adaptive tuning",
+                                                          )}
+                                                        </Chip>
+                                                      )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      (tNode.tlsSecurity ===
+                                                      "pinned" ? (
+                                                        <>
+                                                          <Chip mono>
+                                                            pinSHA256 ·{" "}
+                                                            {tNode.sni ||
+                                                              DEFAULT_TLS_SNI}
+                                                          </Chip>
+                                                          {tNode.ech && (
+                                                            <Chip className="accent-chip">
+                                                              ECH
+                                                            </Chip>
+                                                          )}
+                                                        </>
+                                                      ) : (
+                                                        <Badge tone="warning">
+                                                          {translate(
+                                                            "Legacy TLS",
+                                                          )}
+                                                        </Badge>
+                                                      ))}
+                                                  </>
+                                                )}
                                               </div>
                                             </div>
                                           </ScrollArea>
@@ -1663,7 +1737,10 @@ function App() {
                                                     : translate("Deploy")}
                                                 </span>
                                                 <span className="mono muted">
-                                                  {tNode.version || "v2"}
+                                                  {tNode.version ||
+                                                    (tIsVless
+                                                      ? DEFAULT_XRAY_VERSION
+                                                      : "v2")}
                                                 </span>
                                               </Button>
                                               <Button
@@ -1687,6 +1764,20 @@ function App() {
                                                     : translate("Clean")}
                                                 </Badge>
                                               </Button>
+                                              {tNodes.length < 2 && (
+                                                <Button
+                                                  className="quick-row-btn"
+                                                  onClick={() => save("nodes")}
+                                                >
+                                                  <span>
+                                                    {translate("Attach Node")}
+                                                  </span>
+                                                  <Plus
+                                                    size={14}
+                                                    className="muted"
+                                                  />
+                                                </Button>
+                                              )}
                                             </>
                                           ) : (
                                             <Button
@@ -1784,22 +1875,40 @@ function App() {
                               </div>
                               <QuotaBar row={h} />
                               <div className="compact-foot">
-                                {node ? (
+                                {hostNodes.length > 0 ? (
                                   <div className="chip-group">
-                                    <Badge tone={node.drift ? "warning" : nTone}>
-                                      {node.name}
-                                      {node.drift
-                                        ? ` · ${translate("Drift")}`
-                                        : ` · ${translate("{0} online", clients)}`}
-                                    </Badge>
-                                    {(node.version ||
-                                      (node.status &&
-                                        node.status !== "draft")) &&
-                                      node.tlsSecurity !== "pinned" && (
-                                        <Badge tone="warning">
-                                          {translate("Legacy TLS")}
-                                        </Badge>
-                                      )}
+                                    {hostNodes.map((node) => {
+                                      const clients = Object.values(
+                                        node.online || {},
+                                      ).reduce(
+                                        (a: any, b: any) => a + b,
+                                        0,
+                                      ) as number;
+                                      const nTone = nodeTone(node, h);
+                                      const isVless =
+                                        nodeProtocol(node) === "vless-reality";
+                                      return (
+                                        <Fragment key={node.id}>
+                                          <Badge
+                                            tone={node.drift ? "warning" : nTone}
+                                          >
+                                            {node.name}
+                                            {node.drift
+                                              ? ` · ${translate("Drift")}`
+                                              : ` · ${translate("{0} online", clients)}`}
+                                          </Badge>
+                                          {!isVless &&
+                                            (node.version ||
+                                              (node.status &&
+                                                node.status !== "draft")) &&
+                                            node.tlsSecurity !== "pinned" && (
+                                              <Badge tone="warning">
+                                                {translate("Legacy TLS")}
+                                              </Badge>
+                                            )}
+                                        </Fragment>
+                                      );
+                                    })}
                                   </div>
                                 ) : (
                                   <Chip>{translate("No node")}</Chip>

@@ -5,7 +5,7 @@ import { token } from "../crypto";
 import { strip } from "../db";
 import { HttpError } from "../errors";
 import { issuePasswordLink, revokePortalAccess } from "../sign-in";
-import { kickUser } from "../tasks";
+import { kickUser, syncVlessNodes } from "../tasks";
 import { formatLinks, subscriptionLink } from "../subscriptions";
 import type { Routes } from "./context";
 
@@ -45,6 +45,7 @@ export function registerUsersRoutes({ app, s, entity, view }: Routes) {
           subscriptionToken: token(),
         });
         usage(s, user);
+        if (user.nodeIds.length) syncVlessNodes(s, user.nodeIds);
         s.event(user.id, "user.created", {});
         return user;
       })
@@ -66,8 +67,13 @@ export function registerUsersRoutes({ app, s, entity, view }: Routes) {
         const removed = old.nodeIds.filter(
           (id: string) => !data.nodeIds.includes(id),
         );
+        const added = data.nodeIds.filter(
+          (id: string) => !old.nodeIds.includes(id),
+        );
         if (removed.length) kickUser(s, old.id, removed);
+        if (added.length) syncVlessNodes(s, added);
         if (!userAllowed(s, e)) kickUser(s, e.id);
+        else syncVlessNodes(s, e.nodeIds);
         s.event(e.id, "user.updated", {});
       })
       .immediate();

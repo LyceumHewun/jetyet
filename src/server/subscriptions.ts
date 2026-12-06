@@ -1,3 +1,9 @@
+import {
+  DEFAULT_REALITY_CANDIDATES,
+  DEFAULT_REALITY_FINGERPRINT,
+  nodeProtocol,
+} from "../shared/schemas";
+import { deriveVlessUuid } from "./crypto";
 import type { Entity, Store } from "./db";
 
 export const subscriptionFormats = [
@@ -76,11 +82,37 @@ export function hasEch(node: Entity) {
   );
 }
 
+export function hasReality(node: Entity) {
+  return (
+    nodeProtocol(node) === "vless-reality" &&
+    typeof node.realityTarget === "string" &&
+    node.realityTarget.length > 0 &&
+    typeof node.realityPublicKey === "string" &&
+    node.realityPublicKey.length > 0 &&
+    typeof node.realityShortId === "string" &&
+    node.realityShortId.length > 0
+  );
+}
+
 export function renderShadowrocket(nodes: Entity[], password: string) {
+  const vlessUuid = deriveVlessUuid(password);
   const uris = nodes.map((node) => {
     const host = node.address.includes(":")
       ? `[${node.address}]`
       : node.address;
+    if (nodeProtocol(node) === "vless-reality") {
+      const params = new URLSearchParams({
+        encryption: "none",
+        flow: "xtls-rprx-vision",
+        security: "reality",
+        sni: node.realityTarget || DEFAULT_REALITY_CANDIDATES[0],
+        fp: node.fingerprint || DEFAULT_REALITY_FINGERPRINT,
+        pbk: node.realityPublicKey || "",
+        sid: node.realityShortId || "",
+        type: "tcp",
+      });
+      return `vless://${encodeURIComponent(vlessUuid)}@${host}:${node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
+    }
     const ports = node.hopping || node.port;
     const params = new URLSearchParams();
     if (hasPinnedTls(node)) {

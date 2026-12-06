@@ -189,6 +189,7 @@ export function LogsModal({
 
 export function DeployCommandModal({
   nodeName,
+  protocol = "hysteria2",
   command,
   expiresAt,
   congestion,
@@ -197,18 +198,23 @@ export function DeployCommandModal({
   sni,
   ech,
   echPublicName,
+  realityTarget,
+  fingerprint,
   onDetect,
   onClose,
 }: {
   nodeName: string;
+  protocol?: "hysteria2" | "vless-reality";
   command: string;
   expiresAt: string;
-  congestion: "brutal" | "bbr";
+  congestion?: "brutal" | "bbr";
   tuning: boolean;
-  tlsSecurity: "legacy" | "pinned";
-  sni: string;
-  ech: boolean;
-  echPublicName: string;
+  tlsSecurity?: "legacy" | "pinned";
+  sni?: string;
+  ech?: boolean;
+  echPublicName?: string;
+  realityTarget?: string;
+  fingerprint?: string;
   onDetect: () => void;
   onClose: () => void;
 }) {
@@ -224,15 +230,27 @@ export function DeployCommandModal({
         <div className="deploy-command-box">
           <div className="deploy-command-head">
             <div className="chip-group">
-              <Chip>Hysteria 2</Chip>
-              <Chip>{congestion === "bbr" ? "BBR" : "Brutal"}</Chip>
-              {tlsSecurity === "pinned" ? (
-                <Chip mono>{`pinSHA256 · ${sni}`}</Chip>
+              {protocol === "vless-reality" ? (
+                <>
+                  <Chip>VLESS · REALITY</Chip>
+                  <Chip mono>
+                    {realityTarget || translate("Auto-select target")}
+                  </Chip>
+                  {fingerprint && <Chip>{fingerprint}</Chip>}
+                </>
               ) : (
-                <Badge tone="warning">{translate("Legacy TLS")}</Badge>
-              )}
-              {ech && (
-                <Chip mono className="accent-chip">{`ECH · ${echPublicName}`}</Chip>
+                <>
+                  <Chip>Hysteria 2</Chip>
+                  <Chip>{congestion === "bbr" ? "BBR" : "Brutal"}</Chip>
+                  {tlsSecurity === "pinned" ? (
+                    <Chip mono>{`pinSHA256 · ${sni}`}</Chip>
+                  ) : (
+                    <Badge tone="warning">{translate("Legacy TLS")}</Badge>
+                  )}
+                  {ech && (
+                    <Chip mono className="accent-chip">{`ECH · ${echPublicName}`}</Chip>
+                  )}
+                </>
               )}
               <Chip>
                 {tuning

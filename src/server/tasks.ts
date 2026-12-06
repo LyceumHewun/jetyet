@@ -1,3 +1,4 @@
+import { nodeProtocol } from "../shared/schemas";
 import type { Store } from "./db";
 export type Task = {
   id: string;
@@ -41,6 +42,45 @@ export function queueKick(
     .get(hostId, payload);
   if (!pending) enqueue(s, hostId, "kick", { nodeId, userIds });
 }
+export function queueXraySync(
+  s: Store,
+  hostId: string,
+  nodeId: string,
+  opts: { restart?: boolean; stop?: boolean } = {},
+) {
+  const payload = JSON.stringify({
+    nodeId,
+    restart: opts.restart === true,
+    stop: opts.stop === true,
+  });
+  const pending = s.db
+    .query(
+      "SELECT id FROM tasks WHERE host=? AND kind='xray-sync' AND state IN ('queued','running') AND payload=?",
+    )
+    .get(hostId, payload);
+  if (!pending)
+    enqueue(s, hostId, "xray-sync", {
+      nodeId,
+      restart: opts.restart === true,
+      stop: opts.stop === true,
+    });
+}
+export function syncVlessNodes(
+  s: Store,
+  onlyNodes?: string[],
+  opts: { restart?: boolean; stop?: boolean } = {},
+) {
+  for (const n of s
+    .list("node")
+    .filter(
+      (n) =>
+        n.status === "ready" &&
+        !n.deleting &&
+        nodeProtocol(n) === "vless-reality" &&
+        (!onlyNodes || onlyNodes.includes(n.id)),
+    ))
+    queueXraySync(s, n.hostId, n.id, opts);
+}
 export function kickUser(s: Store, userId: string, onlyNodes?: string[]) {
   for (const n of s
     .list("node")
@@ -49,16 +89,21 @@ export function kickUser(s: Store, userId: string, onlyNodes?: string[]) {
         n.status === "ready" &&
         !n.deleting &&
         (!onlyNodes || onlyNodes.includes(n.id)),
-    ))
-    queueKick(s, n.hostId, n.id, [userId]);
+    )) {
+    if (nodeProtocol(n) === "vless-reality") {
+      queueXraySync(s, n.hostId, n.id);
+    } else {
+      queueKick(s, n.hostId, n.id, [userId]);
+    }
+  }
 }
 export function claim(s: Store, monitor: boolean, owner: string): Task | null {
   const checkNow = Date.now();
   const hasWork = s.db
     .query<{ id: string }, [number, number]>(
       monitor
-        ? "SELECT id FROM tasks WHERE (state='queued' AND kind='kick' AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1"
-        : "SELECT id FROM tasks WHERE (state='queued' AND kind!='kick' AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1",
+        ? "SELECT id FROM tasks WHERE (state='queued' AND kind IN ('kick','xray-sync') AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1"
+        : "SELECT id FROM tasks WHERE (state='queued' AND kind NOT IN ('kick','xray-sync') AND (lease IS NULL OR lease<=?) AND cancel=0) OR (state='running' AND lease<?) LIMIT 1",
     )
     .get(checkNow, checkNow);
   if (!hasWork) return null;
@@ -71,8 +116,8 @@ export function claim(s: Store, monitor: boolean, owner: string): Task | null {
         )
         .run(now);
       const filter = monitor
-        ? "t.kind='kick' AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.host=t.host AND busy.state='running' AND busy.kind='kick')"
-        : "t.kind!='kick' AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.host=t.host AND busy.state='running' AND busy.kind!='kick')";
+        ? "t.kind IN ('kick','xray-sync') AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.host=t.host AND busy.state='running' AND busy.kind IN ('kick','xray-sync'))"
+        : "t.kind NOT IN ('kick','xray-sync') AND NOT EXISTS (SELECT 1 FROM tasks busy WHERE busy.host=t.host AND busy.state='running' AND busy.kind NOT IN ('kick','xray-sync'))";
       const t = s.db
         .query<Task, [number]>(
           `SELECT t.* FROM tasks t WHERE t.state='queued' AND (t.lease IS NULL OR t.lease<=?) AND ${filter} AND t.cancel=0 ORDER BY t.updated,t.created LIMIT 1`,

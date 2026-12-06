@@ -767,8 +767,11 @@ describe("property 6: TLS, DNS, version ordering, & Shadowrocket", () => {
       ech: true,
       version: "v2.14.0",
     });
-    expect(req.sni).toBe("bing.com");
-    expect(req.echPublicName).toBe("cloudflare-ech.com");
+    expect(req.protocol).toBe("hysteria2");
+    if (req.protocol === "hysteria2") {
+      expect(req.sni).toBe("bing.com");
+      expect(req.echPublicName).toBe("cloudflare-ech.com");
+    }
 
     fc.assert(
       fc.property(

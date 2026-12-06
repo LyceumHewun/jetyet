@@ -2,7 +2,10 @@ import {
   deploymentOptionsSchema,
   deploymentRequestSchema,
   deploymentVersionSchema,
+  nodeProtocol,
   type DeploymentOptions,
+  type HysteriaDeploymentOptions,
+  type VlessDeploymentOptions,
 } from "../shared/schemas";
 import { loadWorkerConfig } from "../server/config";
 import { digest } from "../server/crypto";
@@ -19,7 +22,12 @@ import {
 } from "../server/deployment";
 import { safeError } from "../server/errors";
 import { execute, withHost } from "../server/ssh";
-import { beat, claim, finish, type Task } from "../server/tasks";
+import { beat, claim, finish, queueXraySync, type Task } from "../server/tasks";
+import {
+  XRAY_SERVICE,
+  xrayBaseConfigHash,
+  xrayDetectionScript,
+} from "../server/xray";
 
 type LiveAttestation = {
   certSha256: string;
@@ -31,7 +39,7 @@ type LiveAttestation = {
 };
 
 function extractSecurityFields(
-  options: DeploymentOptions,
+  options: HysteriaDeploymentOptions,
   actual: Record<string, unknown>,
 ) {
   const pinned = options.tlsSecurity === "pinned";
@@ -52,7 +60,7 @@ function extractSecurityFields(
 }
 
 function extractAttestation(
-  options: DeploymentOptions,
+  options: HysteriaDeploymentOptions,
   actual: Record<string, unknown>,
 ): LiveAttestation | null {
   if (actual.runtimeFresh !== true || actual.liveTlsVerified !== true)
@@ -77,7 +85,7 @@ function extractAttestation(
 }
 
 function matchesAttestation(
-  options: DeploymentOptions,
+  options: HysteriaDeploymentOptions,
   actual: Record<string, unknown>,
   attested: LiveAttestation,
 ) {
@@ -92,11 +100,49 @@ function matchesAttestation(
   );
 }
 
+function matchesVlessDeployment(
+  s: Store,
+  node: Entity,
+  actual: Record<string, unknown>,
+  options: VlessDeploymentOptions,
+  version: string,
+): string | null {
+  const resolvedTarget =
+    typeof actual.detectedRealityTarget === "string" &&
+    actual.detectedRealityTarget
+      ? actual.detectedRealityTarget
+      : typeof actual.realityTarget === "string"
+        ? actual.realityTarget
+        : "";
+  if (!resolvedTarget) return null;
+  if (options.realityTarget && options.realityTarget !== resolvedTarget)
+    return null;
+  const expectedHash = xrayBaseConfigHash(s, node, resolvedTarget);
+  const verNumber = version.slice(1);
+  const ok =
+    actual.owner === "jetyet" &&
+    actual.protocol === "vless-reality" &&
+    actual.phase === "ready" &&
+    actual.nodeId === node.id &&
+    actual.hostId === node.hostId &&
+    actual.address === node.address &&
+    actual.port === node.port &&
+    actual.tuning === options.tuning &&
+    actual.fingerprint === options.fingerprint &&
+    actual.realityTarget === resolvedTarget &&
+    actual.version === version &&
+    typeof actual.actualVersion === "string" &&
+    actual.actualVersion.includes(verNumber) &&
+    actual.configHash === expectedHash &&
+    actual.actualHash === expectedHash;
+  return ok ? resolvedTarget : null;
+}
+
 function matchesDeployment(
   s: Store,
   node: Entity,
   actual: Record<string, unknown>,
-  options: DeploymentOptions,
+  options: HysteriaDeploymentOptions,
   version: string,
 ) {
   const expectedHash = digest(serverConfig(s, node, options));
@@ -163,7 +209,7 @@ function matchesDeployment(
 }
 
 function verifiedSecurityFields(
-  options: DeploymentOptions,
+  options: HysteriaDeploymentOptions,
   actual: Record<string, unknown>,
   attested: LiveAttestation | null,
 ) {
@@ -221,222 +267,396 @@ export async function runOperation(
           : t.kind === "upgrade" && "protocol" in p
             ? deploymentOptionsSchema.parse(p)
             : nodeDeploymentOptions(n);
-      checkpoint(
-        1,
-        "Applying native Hysteria 2 deployment; existing connections may be interrupted",
-      );
-      const output = await run(
-        deploymentScript(s, n, version, t.kind === "reapply", options),
-      );
-      for (const line of output.split("\n")) {
-        if (line.startsWith("Adaptive tuning: "))
-          checkpoint(1, safeError(s, Error(line)));
-      }
-      checkpoint(2, "Verifying deployment");
-      let actual = JSON.parse(await run(detectionScript));
-      const curHost = s.get(h.id);
-      const curNode = s.get(n.id);
-      if (!curHost || curHost.deleted || !curNode || curNode.deleted)
-        throw Error("Entity removed during deployment");
-      if (
-        !matchesDeployment(s, curNode, actual, options, version) ||
-        actual.active !== true
-      )
-        throw Error("Deployed configuration verification failed");
-      const needsLiveTlsProof =
-        options.tlsSecurity === "pinned" || options.ech === true;
-      const attested = extractAttestation(options, actual);
-      if (needsLiveTlsProof && !attested)
-        throw Error("Live TLS verification failed for deployment");
-      if (
-        !curNode.enabled ||
-        !curHost.enabled ||
-        curNode.deleting ||
-        curHost.deleting
-      ) {
-        await run(
-          "set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl stop jetyet-hysteria.service\n",
+      if (options.protocol === "vless-reality") {
+        checkpoint(
+          1,
+          "Applying native Xray VLESS + REALITY + Vision deployment; existing connections may be interrupted",
         );
-        actual = JSON.parse(await run(detectionScript));
-      }
-      s.db
-        .transaction(() => {
-          const latestHost = s.get(h.id);
-          const latestNode = s.get(n.id);
+        const output = await run(
+          deploymentScript(s, n, version, t.kind === "reapply", options),
+        );
+        for (const line of output.split("\n")) {
           if (
-            !latestHost ||
-            latestHost.deleted ||
-            latestHost.deleting ||
-            !latestNode ||
-            latestNode.deleted ||
-            latestNode.deleting
+            line.startsWith("Adaptive tuning: ") ||
+            line.startsWith("Selected REALITY target: ")
           )
-            throw Error("Entity removed during deployment");
-          if (
-            !matchesDeployment(s, latestNode, actual, options, version) ||
-            actual.active !== Boolean(latestNode.enabled && latestHost.enabled) ||
-            (attested && !matchesAttestation(options, actual, attested))
-          )
-            throw Error("Deployed configuration verification failed");
-          s.put(
-            "node",
-            {
-              ...strip(latestNode),
-              ...options,
-              ...verifiedSecurityFields(options, actual, attested),
-              status: "ready",
-              version,
-              configHash: actual.configHash,
-            },
-            undefined,
-            latestNode.id,
+            checkpoint(1, safeError(s, Error(line)));
+        }
+        checkpoint(2, "Verifying deployment");
+        let actual = JSON.parse(await run(xrayDetectionScript));
+        const curHost = s.get(h.id);
+        const curNode = s.get(n.id);
+        if (!curHost || curHost.deleted || !curNode || curNode.deleted)
+          throw Error("Entity removed during deployment");
+        let resolvedTarget = matchesVlessDeployment(
+          s,
+          curNode,
+          actual,
+          options,
+          version,
+        );
+        if (!resolvedTarget || actual.active !== true)
+          throw Error("Deployed configuration verification failed");
+        if (
+          !curNode.enabled ||
+          !curHost.enabled ||
+          curNode.deleting ||
+          curHost.deleting
+        ) {
+          await run(
+            `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl stop ${XRAY_SERVICE}\n`,
           );
-        })
-        .immediate();
+          actual = JSON.parse(await run(xrayDetectionScript));
+        }
+        s.db
+          .transaction(() => {
+            const latestHost = s.get(h.id);
+            const latestNode = s.get(n.id);
+            if (
+              !latestHost ||
+              latestHost.deleted ||
+              latestHost.deleting ||
+              !latestNode ||
+              latestNode.deleted ||
+              latestNode.deleting
+            )
+              throw Error("Entity removed during deployment");
+            resolvedTarget = matchesVlessDeployment(
+              s,
+              latestNode,
+              actual,
+              options,
+              version,
+            );
+            if (
+              !resolvedTarget ||
+              actual.active !== Boolean(latestNode.enabled && latestHost.enabled)
+            )
+              throw Error("Deployed configuration verification failed");
+            s.put(
+              "node",
+              {
+                ...strip(latestNode),
+                ...options,
+                realityTarget: resolvedTarget,
+                ...(typeof actual.deploymentId === "string" &&
+                actual.deploymentId
+                  ? { deploymentId: actual.deploymentId }
+                  : {}),
+                status: "ready",
+                version,
+                configHash: actual.configHash,
+              },
+              undefined,
+              latestNode.id,
+            );
+          })
+          .immediate();
+      } else {
+        checkpoint(
+          1,
+          "Applying native Hysteria 2 deployment; existing connections may be interrupted",
+        );
+        const output = await run(
+          deploymentScript(s, n, version, t.kind === "reapply", options),
+        );
+        for (const line of output.split("\n")) {
+          if (line.startsWith("Adaptive tuning: "))
+            checkpoint(1, safeError(s, Error(line)));
+        }
+        checkpoint(2, "Verifying deployment");
+        let actual = JSON.parse(await run(detectionScript));
+        const curHost = s.get(h.id);
+        const curNode = s.get(n.id);
+        if (!curHost || curHost.deleted || !curNode || curNode.deleted)
+          throw Error("Entity removed during deployment");
+        if (
+          !matchesDeployment(s, curNode, actual, options, version) ||
+          actual.active !== true
+        )
+          throw Error("Deployed configuration verification failed");
+        const needsLiveTlsProof =
+          options.tlsSecurity === "pinned" || options.ech === true;
+        const attested = extractAttestation(options, actual);
+        if (needsLiveTlsProof && !attested)
+          throw Error("Live TLS verification failed for deployment");
+        if (
+          !curNode.enabled ||
+          !curHost.enabled ||
+          curNode.deleting ||
+          curHost.deleting
+        ) {
+          await run(
+            "set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl stop jetyet-hysteria.service\n",
+          );
+          actual = JSON.parse(await run(detectionScript));
+        }
+        s.db
+          .transaction(() => {
+            const latestHost = s.get(h.id);
+            const latestNode = s.get(n.id);
+            if (
+              !latestHost ||
+              latestHost.deleted ||
+              latestHost.deleting ||
+              !latestNode ||
+              latestNode.deleted ||
+              latestNode.deleting
+            )
+              throw Error("Entity removed during deployment");
+            if (
+              !matchesDeployment(s, latestNode, actual, options, version) ||
+              actual.active !==
+                Boolean(latestNode.enabled && latestHost.enabled) ||
+              (attested && !matchesAttestation(options, actual, attested))
+            )
+              throw Error("Deployed configuration verification failed");
+            s.put(
+              "node",
+              {
+                ...strip(latestNode),
+                ...options,
+                ...verifiedSecurityFields(options, actual, attested),
+                status: "ready",
+                version,
+                configHash: actual.configHash,
+              },
+              undefined,
+              latestNode.id,
+            );
+          })
+          .immediate();
+      }
     } else if (t.kind === "detect") {
       if (!n || n.deleted || n.deleting)
         throw Error("Plan a node before detection");
       checkpoint(1, "Detecting platform-owned deployment");
-      let actual = JSON.parse(await run(detectionScript));
-      const detected = deploymentRequestSchema.safeParse(actual);
-      const current = () => {
-        const host = s.get(t.host);
-        const node = s.get(n.id);
+      if (nodeProtocol(n) === "vless-reality") {
+        let actual = JSON.parse(await run(xrayDetectionScript));
+        const detected = deploymentRequestSchema.safeParse(actual);
+        const current = () => {
+          const host = s.get(t.host);
+          const node = s.get(n.id);
+          if (
+            !host ||
+            host.deleted ||
+            host.deleting ||
+            !node ||
+            node.deleted ||
+            node.deleting ||
+            node.hostId !== host.id
+          )
+            throw Error("Entity removed during detection");
+          return { node, active: Boolean(host.enabled && node.enabled) };
+        };
+        const planned = current();
         if (
-          !host ||
-          host.deleted ||
-          host.deleting ||
-          !node ||
-          node.deleted ||
-          node.deleting ||
-          node.hostId !== host.id
+          !detected.success ||
+          detected.data.protocol !== "vless-reality" ||
+          !matchesVlessDeployment(
+            s,
+            planned.node,
+            actual,
+            detected.data,
+            detected.data.version,
+          )
         )
-          throw Error("Entity removed during detection");
-        return { node, active: Boolean(host.enabled && node.enabled) };
-      };
-      const planned = current();
-      if (
-        !detected.success ||
-        !matchesDeployment(
-          s,
-          planned.node,
-          actual,
-          detected.data,
-          detected.data.version,
-        )
-      )
-        throw Error("Remote deployment does not match the planned node");
-      const { version, ...options } = detected.data;
-      validateDeploymentVersion(version, options);
-      const needsLiveTlsProof =
-        options.tlsSecurity === "pinned" || options.ech === true;
-      let attested =
-        actual.active === true ? extractAttestation(options, actual) : null;
-      const runServiceState = async (wantActive: boolean) => {
-        if (actual.active === wantActive) return;
-        await run(
-          `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl ${wantActive ? "start" : "stop"} jetyet-hysteria.service\n`,
-        );
-        actual = JSON.parse(await run(detectionScript));
-        if (
-          !matchesDeployment(s, planned.node, actual, options, version) ||
-          actual.active !== wantActive
-        )
-          throw Error(
-            wantActive
-              ? "Remote deployment failed to start with verified rules"
-              : "Remote deployment failed to stop",
+          throw Error("Remote deployment does not match the planned node");
+        const { version, ...options } = detected.data;
+        validateDeploymentVersion(version, options);
+        if (actual.active !== planned.active) {
+          await run(
+            `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl ${planned.active ? "start" : "stop"} ${XRAY_SERVICE}\n`,
           );
-        if (wantActive) {
-          const nextAttested = extractAttestation(options, actual);
-          if (needsLiveTlsProof && !nextAttested)
-            throw Error("Live TLS verification failed for started deployment");
-          if (nextAttested) attested = nextAttested;
+          actual = JSON.parse(await run(xrayDetectionScript));
         }
-      };
-      if (needsLiveTlsProof && !attested) {
-        if (actual.active === true)
-          throw Error("Live TLS verification failed for running deployment");
-        if (planned.active) {
-          await runServiceState(true);
-        } else {
-          actual = JSON.parse(await run(controlledProbeScript));
-          const probeAttested = extractAttestation(options, actual);
+        s.db
+          .transaction(() => {
+            const latest = current();
+            const resolvedTarget = matchesVlessDeployment(
+              s,
+              latest.node,
+              actual,
+              options,
+              version,
+            );
+            if (!resolvedTarget || actual.active !== latest.active)
+              throw Error("Planned node configuration changed during detection");
+            s.put(
+              "node",
+              {
+                ...strip(latest.node),
+                ...options,
+                realityTarget: resolvedTarget,
+                ...(typeof actual.deploymentId === "string" &&
+                actual.deploymentId
+                  ? { deploymentId: actual.deploymentId }
+                  : {}),
+                status: "ready",
+                version,
+                configHash: actual.configHash,
+              },
+              undefined,
+              latest.node.id,
+            );
+          })
+          .immediate();
+      } else {
+        let actual = JSON.parse(await run(detectionScript));
+        const detected = deploymentRequestSchema.safeParse(actual);
+        const current = () => {
+          const host = s.get(t.host);
+          const node = s.get(n.id);
+          if (
+            !host ||
+            host.deleted ||
+            host.deleting ||
+            !node ||
+            node.deleted ||
+            node.deleting ||
+            node.hostId !== host.id
+          )
+            throw Error("Entity removed during detection");
+          return { node, active: Boolean(host.enabled && node.enabled) };
+        };
+        const planned = current();
+        if (
+          !detected.success ||
+          detected.data.protocol !== "hysteria2" ||
+          !matchesDeployment(
+            s,
+            planned.node,
+            actual,
+            detected.data,
+            detected.data.version,
+          )
+        )
+          throw Error("Remote deployment does not match the planned node");
+        const { version, ...options } = detected.data;
+        validateDeploymentVersion(version, options);
+        const needsLiveTlsProof =
+          options.tlsSecurity === "pinned" || options.ech === true;
+        let attested =
+          actual.active === true ? extractAttestation(options, actual) : null;
+        const runServiceState = async (wantActive: boolean) => {
+          if (actual.active === wantActive) return;
+          await run(
+            `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl ${wantActive ? "start" : "stop"} jetyet-hysteria.service\n`,
+          );
+          actual = JSON.parse(await run(detectionScript));
           if (
             !matchesDeployment(s, planned.node, actual, options, version) ||
-            actual.active !== false ||
-            !probeAttested
+            actual.active !== wantActive
           )
-            throw Error("Live TLS verification failed for stopped deployment");
-          attested = probeAttested;
+            throw Error(
+              wantActive
+                ? "Remote deployment failed to start with verified rules"
+                : "Remote deployment failed to stop",
+            );
+          if (wantActive) {
+            const nextAttested = extractAttestation(options, actual);
+            if (needsLiveTlsProof && !nextAttested)
+              throw Error("Live TLS verification failed for started deployment");
+            if (nextAttested) attested = nextAttested;
+          }
+        };
+        if (needsLiveTlsProof && !attested) {
+          if (actual.active === true)
+            throw Error("Live TLS verification failed for running deployment");
+          if (planned.active) {
+            await runServiceState(true);
+          } else {
+            actual = JSON.parse(await run(controlledProbeScript));
+            const probeAttested = extractAttestation(options, actual);
+            if (
+              !matchesDeployment(s, planned.node, actual, options, version) ||
+              actual.active !== false ||
+              !probeAttested
+            )
+              throw Error("Live TLS verification failed for stopped deployment");
+            attested = probeAttested;
+          }
         }
+        await runServiceState(planned.active);
+        const beforePublish = current();
+        if (
+          !matchesDeployment(s, beforePublish.node, actual, options, version) ||
+          (attested && !matchesAttestation(options, actual, attested))
+        )
+          throw Error("Planned node configuration changed during detection");
+        await runServiceState(beforePublish.active);
+        if (
+          needsLiveTlsProof &&
+          (!attested || !matchesAttestation(options, actual, attested))
+        )
+          throw Error("Live TLS verification failed for detected deployment");
+        s.db
+          .transaction(() => {
+            const latest = current();
+            if (
+              !matchesDeployment(s, latest.node, actual, options, version) ||
+              actual.active !== latest.active ||
+              (attested && !matchesAttestation(options, actual, attested))
+            )
+              throw Error("Planned node configuration changed during detection");
+            s.put(
+              "node",
+              {
+                ...strip(latest.node),
+                ...options,
+                ...verifiedSecurityFields(options, actual, attested),
+                status: "ready",
+                version,
+                configHash: actual.configHash,
+              },
+              undefined,
+              latest.node.id,
+            );
+          })
+          .immediate();
       }
-      await runServiceState(planned.active);
-      const beforePublish = current();
-      if (
-        !matchesDeployment(s, beforePublish.node, actual, options, version) ||
-        (attested && !matchesAttestation(options, actual, attested))
-      )
-        throw Error("Planned node configuration changed during detection");
-      await runServiceState(beforePublish.active);
-      if (
-        needsLiveTlsProof &&
-        (!attested || !matchesAttestation(options, actual, attested))
-      )
-        throw Error("Live TLS verification failed for detected deployment");
-      s.db
-        .transaction(() => {
-          const latest = current();
-          if (
-            !matchesDeployment(s, latest.node, actual, options, version) ||
-            actual.active !== latest.active ||
-            (attested && !matchesAttestation(options, actual, attested))
-          )
-            throw Error("Planned node configuration changed during detection");
-          s.put(
-            "node",
-            {
-              ...strip(latest.node),
-              ...options,
-              ...verifiedSecurityFields(options, actual, attested),
-              status: "ready",
-              version,
-              configHash: actual.configHash,
-            },
-            undefined,
-            latest.node.id,
-          );
-        })
-        .immediate();
     } else if (t.kind === "host-state" || t.kind === "node-state") {
       const curHost = s.get(h.id);
-      const curNode = p.nodeId
-        ? s.get(p.nodeId)
-        : s.list("node").find((node) => node.hostId === h.id) || null;
-      if (
-        curHost &&
-        !curHost.deleted &&
-        !curHost.deleting &&
-        curNode &&
-        !curNode.deleted &&
-        !curNode.deleting &&
-        curNode.status !== "draft"
-      ) {
-        checkpoint(1, "Applying administrator service state");
-        await run(
-          `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl ${curHost.enabled && curNode.enabled ? "start" : "stop"} jetyet-hysteria.service\n`,
-        );
+      const targetNodes = p.nodeId
+        ? [s.get(p.nodeId)].filter((x): x is Entity => !!x)
+        : s.list("node").filter((node) => node.hostId === h.id);
+      if (curHost && !curHost.deleted && !curHost.deleting) {
+        for (const curNode of targetNodes) {
+          if (
+            curNode.deleted ||
+            curNode.deleting ||
+            curNode.status === "draft"
+          )
+            continue;
+          const isVless = nodeProtocol(curNode) === "vless-reality";
+          const unit = isVless ? XRAY_SERVICE : "jetyet-hysteria.service";
+          checkpoint(1, `Applying administrator service state (${unit})`);
+          await run(
+            `set -e\nexec 9>/run/jetyet-operation.lock\nflock -w 15 9\nsystemctl ${curHost.enabled && curNode.enabled ? "start" : "stop"} ${unit}\n`,
+          );
+          if (isVless && curHost.enabled && curNode.enabled) {
+            queueXraySync(s, curHost.id, curNode.id);
+          }
+        }
       }
     } else if (t.kind === "delete") {
       const target = s.get(p.entityId);
       if (!target) throw Error("Deletion target missing");
+      const nodesToRemove =
+        target.kind === "host"
+          ? s.list("node").filter((node) => node.hostId === target.id)
+          : target.kind === "node"
+            ? [target]
+            : [];
       checkpoint(1, "Removing platform-owned VPN service and credentials");
-      if (n) await run(removeScript(n.id));
+      for (const node of nodesToRemove) {
+        await run(removeScript(node.id, nodeProtocol(node)));
+      }
       checkpoint(2, "Remote cleanup confirmed");
       s.db
         .transaction(() => {
-          if (n)
-            s.db.query("UPDATE entities SET deleted=1 WHERE id=?").run(n.id);
+          for (const node of nodesToRemove)
+            s.db.query("UPDATE entities SET deleted=1 WHERE id=?").run(node.id);
           s.db.query("UPDATE entities SET deleted=1 WHERE id=?").run(target.id);
           s.event(target.id, "deletion.completed", {
             remoteCleanup: "confirmed",

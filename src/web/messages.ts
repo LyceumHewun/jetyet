@@ -829,6 +829,43 @@ export const zhHans = {
   "Scroll for more": "向下滚动加载更多",
   "Failed to load more records.": "加载更多记录失败。",
   Retry: "重试",
+  "TCP listen port": "TCP 监听端口",
+  "Protocol cannot be changed after node creation.":
+    "节点创建后不可更改协议。",
+  "Each VPS can host at most one Hysteria 2 node and one VLESS + REALITY + Vision node.":
+    "每台 VPS 最多托管 1 个 Hysteria 2 节点和 1 个 VLESS + REALITY + Vision 节点。",
+  "Native Xray-core VLESS + REALITY + Vision · TCP 443 coexists with Hysteria 2 UDP 443. Network changes require a reapply operation.":
+    "原生 Xray-core VLESS + REALITY + Vision · TCP 443 可与 Hysteria 2 UDP 443 共存。修改网络设置后需重新应用配置。",
+  "Target Xray-core version": "目标 Xray-core 版本",
+  "Explicit Xray-core release version (e.g. {0}).":
+    "显式指定 Xray-core 发布版本（例如 {0}）。",
+  "REALITY & TLS": "REALITY 与 TLS",
+  "REALITY target domain": "REALITY 伪装目标域名",
+  "Optional. Leave blank to auto-select the lowest-latency reachable default target from the VPS ({0}).":
+    "可选。留空将在部署时从 VPS 自动测速选取延迟最低的默认伪装域名（{0}）。",
+  "Auto-select lowest latency": "自动测速选最低延迟",
+  "Auto-select target": "自动测速选目标",
+  "Client uTLS fingerprint": "客户端 uTLS 指纹",
+  "TLS client fingerprint published to subscriptions.":
+    "发布到订阅中的 TLS 客户端指纹。",
+  "Optional and off by default. May enable kernel TCP BBR, raise TCP buffers, and add swap on low-memory VPS when host conditions allow.":
+    "可选且默认关闭。在主机条件允许时可启用内核 TCP BBR、提高 TCP 缓冲区并在低内存 VPS 上添加 swap。",
+  "Changing REALITY target or uTLS fingerprint requires subscribers to refresh their subscription after the verified settings are published.":
+    "更改 REALITY 伪装目标或 uTLS 指纹后，新配置验证并发布后订阅用户需刷新一次订阅。",
+  "VLESS REALITY NODE": "VLESS REALITY 节点",
+  "Only one VLESS + REALITY + Vision node is allowed per VPS":
+    "每台 VPS 只允许部署一个 VLESS + REALITY + Vision 节点",
+  "A node protocol cannot be changed after creation":
+    "节点创建后不可更改协议",
+  "Deployment protocol does not match this node":
+    "部署协议与该节点不匹配",
+  "Specify an explicit Xray-core version": "请指定显式 Xray-core 版本号",
+  "Xray service is not running.": "Xray 服务未运行。",
+  "Xray Stats API collection failed; host SSH remains reachable.":
+    "Xray 统计 API 采集失败；主机 SSH 仍可达。",
+  "Management host Xray binary was not found":
+    "未找到控制面宿主机 Xray 二进制文件",
+  "VLESS REALITY settings are incomplete": "VLESS REALITY 配置不完整",
 } as const;
 
 export type Message = keyof typeof zhHans;
