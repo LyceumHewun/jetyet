@@ -65,6 +65,7 @@ import {
   InlineTelemetry,
   initDocumentScrollbars,
   LanguageControl,
+  LogsModal,
   MiniBar,
   Overview,
   PasswordLinkModal,
@@ -99,8 +100,10 @@ import { SubscriptionPortal } from "./portal";
 import "./styles.css";
 import {
   formatLabel,
+  operationLabel,
   probeLabel,
   SUBSCRIPTION_FORMATS,
+  taskLabel,
 } from "./labels";
 import type {
   PortalData,
@@ -1362,11 +1365,66 @@ function App() {
                             ) ?? tNodes[0];
                           const tIsVless =
                             tNode && nodeProtocol(tNode) === "vless-reality";
+                          const isNodeDeployed = Boolean(
+                            tNode &&
+                              (tNode.status === "ready" ||
+                                (tNode.version && tNode.status !== "draft")),
+                          );
+                          const activeNodeTask = tNode
+                            ? state.tasks.find((task) => {
+                                if (
+                                  task.host !== target.id ||
+                                  (task.state !== "queued" &&
+                                    task.state !== "running") ||
+                                  ![
+                                    "deploy",
+                                    "upgrade",
+                                    "reapply",
+                                    "detect",
+                                  ].includes(task.kind)
+                                )
+                                  return false;
+                                try {
+                                  const p = JSON.parse(task.payload || "{}");
+                                  return !p.nodeId || p.nodeId === tNode.id;
+                                } catch {
+                                  return true;
+                                }
+                              })
+                            : undefined;
+                          const openTaskLogs = (task: Row) => {
+                            void api(`tasks/${task.id}/logs`).then((logs) =>
+                              setModal(() => (
+                                <LogsModal
+                                  title={`${operationLabel(task.kind)} · ${target.name}`}
+                                  logs={logs || []}
+                                  onClose={() => setModal(null)}
+                                />
+                              )),
+                            );
+                          };
+                          const attachMissingNode = () =>
+                            save("nodes", undefined, {
+                              hostId: target.id,
+                              protocol: tNodes.some(
+                                (tn) => nodeProtocol(tn) === "hysteria2",
+                              )
+                                ? "vless-reality"
+                                : "hysteria2",
+                            });
                           const hostActions: [string, () => void][] = [
                             [
                               translate("Edit VPS"),
                               () => save("hosts", target),
                             ],
+                            ...(tNodes.length > 0 && tNodes.length < 2
+                              ? ([
+                                  [
+                                    translate("Attach Node"),
+                                    attachMissingNode,
+                                  ],
+                                ] as [string, () => void][])
+                              : []),
                             [
                               translate("Full telemetry"),
                               () => history(target),
@@ -1420,6 +1478,13 @@ function App() {
                                 )),
                             ],
                           ];
+                          const runOrInspectNodeOp = (kind: string) => {
+                            if (activeNodeTask && kind !== "command") {
+                              openTaskLogs(activeNodeTask);
+                              return;
+                            }
+                            operation(tNode!, kind);
+                          };
                           const nodeActions: [string, () => void][] = tNode
                             ? [
                                 [
@@ -1428,7 +1493,7 @@ function App() {
                                 ],
                                 [
                                   translate("Deploy"),
-                                  () => operation(tNode, "deploy"),
+                                  () => runOrInspectNodeOp("deploy"),
                                 ],
                                 [
                                   translate("Show deploy command"),
@@ -1436,11 +1501,11 @@ function App() {
                                 ],
                                 [
                                   translate("Detect installation"),
-                                  () => operation(tNode, "detect"),
+                                  () => runOrInspectNodeOp("detect"),
                                 ],
                                 [
                                   translate("Upgrade"),
-                                  () => operation(tNode, "upgrade"),
+                                  () => runOrInspectNodeOp("upgrade"),
                                 ],
                                 [
                                   translate("Inspect drift"),
@@ -1448,7 +1513,7 @@ function App() {
                                 ],
                                 [
                                   translate("Reapply config"),
-                                  () => operation(tNode, "reapply"),
+                                  () => runOrInspectNodeOp("reapply"),
                                 ],
                                 [
                                   translate("Node history"),
@@ -1734,73 +1799,69 @@ function App() {
                                         <div className="expanded-quick-actions">
                                           {tNode ? (
                                             <>
-                                              <Button
-                                                className="quick-row-btn"
-                                                onClick={() =>
-                                                  operation(
-                                                    tNode,
-                                                    tNode.version
-                                                      ? "upgrade"
-                                                      : "deploy",
-                                                  )
-                                                }
-                                              >
-                                                <span>
-                                                  {tNode.version
-                                                    ? translate("Upgrade")
-                                                    : translate("Deploy")}
-                                                </span>
-                                                <span className="mono muted">
-                                                  {tNode.version ||
-                                                    (tIsVless
-                                                      ? DEFAULT_XRAY_VERSION
-                                                      : "v2")}
-                                                </span>
-                                              </Button>
-                                              <Button
-                                                className="quick-row-btn"
-                                                onClick={() =>
-                                                  inspectDrift(tNode)
-                                                }
-                                              >
-                                                <span>
-                                                  {translate("Config drift")}
-                                                </span>
-                                                <Badge
-                                                  tone={
-                                                    tNode.drift
-                                                      ? "warning"
-                                                      : "good"
-                                                  }
-                                                >
-                                                  {tNode.drift
-                                                    ? translate("Drift")
-                                                    : translate("Clean")}
-                                                </Badge>
-                                              </Button>
-                                              {tNodes.length < 2 && (
+                                              {activeNodeTask ? (
                                                 <Button
                                                   className="quick-row-btn"
                                                   onClick={() =>
-                                                    save("nodes", undefined, {
-                                                      hostId: target.id,
-                                                      protocol: tNodes.some(
-                                                        (tn) =>
-                                                          nodeProtocol(tn) ===
-                                                          "hysteria2",
-                                                      )
-                                                        ? "vless-reality"
-                                                        : "hysteria2",
-                                                    })
+                                                    openTaskLogs(activeNodeTask)
+                                                  }
+                                                >
+                                                  <span className="inline-flex">
+                                                    <LoaderCircle
+                                                      size={13}
+                                                      className="spinning"
+                                                      aria-hidden="true"
+                                                    />{" "}
+                                                    {operationLabel(
+                                                      activeNodeTask.kind,
+                                                    )}
+                                                  </span>
+                                                  <Badge tone="accent">
+                                                    {taskLabel(
+                                                      activeNodeTask.state,
+                                                    )}
+                                                  </Badge>
+                                                </Button>
+                                              ) : (
+                                                !isNodeDeployed && (
+                                                  <Button
+                                                    className="quick-row-btn"
+                                                    onClick={() =>
+                                                      operation(tNode, "deploy")
+                                                    }
+                                                  >
+                                                    <span>
+                                                      {translate("Deploy")}
+                                                    </span>
+                                                    <span className="mono muted">
+                                                      {tIsVless
+                                                        ? DEFAULT_XRAY_VERSION
+                                                        : "v2"}
+                                                    </span>
+                                                  </Button>
+                                                )
+                                              )}
+                                              {isNodeDeployed && (
+                                                <Button
+                                                  className="quick-row-btn"
+                                                  onClick={() =>
+                                                    inspectDrift(tNode)
                                                   }
                                                 >
                                                   <span>
-                                                    {translate("Attach Node")}
+                                                    {translate("Config drift")}
                                                   </span>
-                                                  <Plus
-                                                    size={14}
-                                                    className="muted"
-                                                  />
+                                                  <Badge
+                                                    tone={
+                                                      tNode.drift
+                                                        ? "warning"
+                                                        : "good"
+                                                    }
+                                                  >
+                                                    {tNode.drift
+                                                      ? translate("Drift")
+                                                      : translate("Clean")}
+                                                  </Badge>
                                                 </Button>
                                               )}
                                             </>
@@ -1817,17 +1878,6 @@ function App() {
                                               {translate("Attach Node")}
                                             </Button>
                                           )}
-                                          <Button
-                                            className="quick-row-btn"
-                                            onClick={() => reset(target)}
-                                          >
-                                            <span>
-                                              {translate("Reset usage")}
-                                            </span>
-                                            <span className="mono muted">
-                                              {when(target.usage.next)}
-                                            </span>
-                                          </Button>
                                           <Button
                                             className="quick-row-btn"
                                             onClick={() => history(target)}

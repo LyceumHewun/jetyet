@@ -880,6 +880,8 @@ export const zhHans = {
     "允许修改内核（安装 XanMod LTS BBRv3 并自动重启 VPS）",
   "Enabling XanMod LTS kernel optimization will automatically reboot this VPS after deployment completes, briefly interrupting all services on the host.":
     "启用 XanMod LTS 内核优化后，部署完成将自动重启此 VPS，期间该主机上的所有服务会短暂中断约 30 秒。",
+  "An operation is already queued or running for this node":
+    "该节点已有排队或执行中的后台任务，请勿重复提交",
 } as const;
 
 export type Message = keyof typeof zhHans;

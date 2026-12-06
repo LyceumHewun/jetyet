@@ -20,6 +20,7 @@ import {
   serverConfig,
   validateDeploymentVersion,
 } from "../deployment";
+import { HttpError } from "../errors";
 import { quote } from "../ssh";
 import { enqueue } from "../tasks";
 import { templateGroupNames } from "../templates";
@@ -144,6 +145,16 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
         kind: z.enum(["deploy", "upgrade", "reapply", "detect"]),
       })
       .parse(raw);
+    const activeTask = s.db
+      .query<{ id: string }, [string, string]>(
+        "SELECT id FROM tasks WHERE host=? AND kind IN ('deploy','upgrade','reapply','detect') AND state IN ('queued','running') AND json_extract(payload,'$.nodeId')=? LIMIT 1",
+      )
+      .get(n.hostId, n.id);
+    if (activeTask)
+      throw new HttpError(
+        409,
+        "An operation is already queued or running for this node",
+      );
     const expectedRevision = revision(n, h);
     let payload: Record<string, unknown> = { nodeId: n.id };
     if (kind === "deploy") {
