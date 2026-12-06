@@ -1475,7 +1475,7 @@ describe("detect operation and concurrent safety", () => {
     });
     expect(tooOldEch.status).toBe(400);
 
-    // Queue two concurrent upgrades from the same snapshot; second must be rejected as stale
+    // Reject a second upgrade while one is already queued.
     const queued = await app.request(`/api/nodes/${node.id}/operation`, {
       method: "POST",
       headers: { origin: s.config.origin, cookie },
@@ -1492,7 +1492,7 @@ describe("detect operation and concurrent safety", () => {
       }),
     });
     expect(queued.status).toBe(202);
-    const staleQueued = await app.request(`/api/nodes/${node.id}/operation`, {
+    const duplicateQueued = await app.request(`/api/nodes/${node.id}/operation`, {
       method: "POST",
       headers: { origin: s.config.origin, cookie },
       body: JSON.stringify({
@@ -1507,7 +1507,7 @@ describe("detect operation and concurrent safety", () => {
         echPublicName: "",
       }),
     });
-    expect(staleQueued.status).toBe(202);
+    expect(duplicateQueued.status).toBe(409);
 
     const upgradedOptions = {
       protocol: "hysteria2" as const,
@@ -1551,8 +1551,6 @@ describe("detect operation and concurrent safety", () => {
     ).rejects.toThrow("Deployed configuration verification failed");
     finish(s, task, "failed");
 
-    const staleTask = claim(s, false, "ops")!;
-    finish(s, staleTask, "cancelled");
     const retryQueued = await app.request(`/api/nodes/${node.id}/operation`, {
       method: "POST",
       headers: { origin: s.config.origin, cookie },
@@ -1569,6 +1567,11 @@ describe("detect operation and concurrent safety", () => {
       }),
     });
     expect(retryQueued.status).toBe(202);
+    const duplicateRetry = await app.request(`/api/tasks/${task.id}/retry`, {
+      method: "POST",
+      headers: { origin: s.config.origin, cookie },
+    });
+    expect(duplicateRetry.status).toBe(409);
     const upgradeTask = claim(s, false, "ops")!;
     await runOperation(s, upgradeTask, async (script) => {
       if (script !== detectionScript) return "Deployment verified";
@@ -1602,11 +1605,11 @@ describe("detect operation and concurrent safety", () => {
     expect((await app.request(legacyLinkPath)).status).toBe(404);
     // Re-running a task carrying the pre-upgrade expectedRevision is rejected
     await expect(
-      runOperation(s, staleTask, async () => "should not execute"),
+      runOperation(s, task, async () => "should not execute"),
     ).rejects.toThrow("Node state changed since this operation was queued");
 
     // Activity retry API rejects stale pre-upgrade tasks instead of requeuing them
-    const staleRetryRes = await app.request(`/api/tasks/${staleTask.id}/retry`, {
+    const staleRetryRes = await app.request(`/api/tasks/${task.id}/retry`, {
       method: "POST",
       headers: { origin: s.config.origin, cookie },
     });

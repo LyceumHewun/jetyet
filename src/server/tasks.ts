@@ -32,11 +32,11 @@ export function enqueue(
        )`,
     )
     .run({
-      $id: id,
-      $host: host,
-      $kind: kind,
-      $payload: JSON.stringify(payload),
-      $now: now,
+      id,
+      host,
+      kind,
+      payload: JSON.stringify(payload),
+      now,
     });
   if (!inserted.changes)
     throw new HttpError(
