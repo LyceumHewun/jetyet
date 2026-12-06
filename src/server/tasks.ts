@@ -1,5 +1,6 @@
 import { nodeProtocol } from "../shared/schemas";
 import type { Store } from "./db";
+import { HttpError } from "./errors";
 export type Task = {
   id: string;
   host: string;
@@ -19,11 +20,29 @@ export function enqueue(
 ) {
   const id = crypto.randomUUID(),
     now = Date.now();
-  s.db
+  const inserted = s.db
     .query(
-      "INSERT INTO tasks(id,host,kind,payload,created,updated) VALUES(?,?,?,?,?,?)",
+      `INSERT INTO tasks(id,host,kind,payload,created,updated)
+       SELECT $id,$host,$kind,$payload,$now,$now
+       WHERE $kind NOT IN ('deploy','upgrade','reapply','detect') OR NOT EXISTS (
+         SELECT 1 FROM tasks WHERE host=$host
+           AND kind IN ('deploy','upgrade','reapply','detect')
+           AND state IN ('queued','running')
+           AND json_extract(payload,'$.nodeId')=json_extract($payload,'$.nodeId')
+       )`,
     )
-    .run(id, host, kind, JSON.stringify(payload), now, now);
+    .run({
+      $id: id,
+      $host: host,
+      $kind: kind,
+      $payload: JSON.stringify(payload),
+      $now: now,
+    });
+  if (!inserted.changes)
+    throw new HttpError(
+      409,
+      "An operation is already queued or running for this node",
+    );
   s.event(host, "operation.queued", { task: id, kind });
   return id;
 }

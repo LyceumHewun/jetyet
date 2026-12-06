@@ -265,19 +265,27 @@ PY
           else
             x_max=16777216; x_rdef=131072; x_wdef=65536; x_bl=4096
           fi
+          boot_sysctl_floor() {
+            local key="$1" value="$2" current
+            if current=$(sysctl -n "$key" 2>/dev/null) &&
+               [[ "$current" =~ ^[0-9]+$ ]] && (( current > value )); then
+              value=$current
+            fi
+            printf '%s = %s\n' "$key" "$value"
+          }
           mkdir -p /etc/modules-load.d /etc/sysctl.d
           printf 'tcp_bbr\n' > /etc/modules-load.d/90-jetyet-bbr.conf 2>/dev/null || true
           cat > /etc/sysctl.d/95-jetyet-tcp.conf <<EOF
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = $x_max
-net.core.wmem_max = $x_max
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.core.optmem_max = 65536
-net.core.somaxconn = $x_bl
-net.core.netdev_max_backlog = $x_bl
-net.ipv4.tcp_max_syn_backlog = $x_bl
+$(boot_sysctl_floor net.core.rmem_max "$x_max")
+$(boot_sysctl_floor net.core.wmem_max "$x_max")
+$(boot_sysctl_floor net.core.rmem_default 262144)
+$(boot_sysctl_floor net.core.wmem_default 262144)
+$(boot_sysctl_floor net.core.optmem_max 65536)
+$(boot_sysctl_floor net.core.somaxconn "$x_bl")
+$(boot_sysctl_floor net.core.netdev_max_backlog "$x_bl")
+$(boot_sysctl_floor net.ipv4.tcp_max_syn_backlog "$x_bl")
 net.ipv4.tcp_rmem = 4096 $x_rdef $x_max
 net.ipv4.tcp_wmem = 4096 $x_wdef $x_max
 net.ipv4.tcp_window_scaling = 1
