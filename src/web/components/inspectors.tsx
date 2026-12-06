@@ -200,6 +200,7 @@ export function DeployCommandModal({
   echPublicName,
   realityTarget,
   fingerprint,
+  kernelTuning,
   onDetect,
   onClose,
 }: {
@@ -209,6 +210,7 @@ export function DeployCommandModal({
   expiresAt: string;
   congestion?: "brutal" | "bbr";
   tuning: boolean;
+  kernelTuning?: boolean;
   tlsSecurity?: "legacy" | "pinned";
   sni?: string;
   ech?: boolean;
@@ -257,6 +259,9 @@ export function DeployCommandModal({
                   ? translate("Adaptive tuning: On")
                   : translate("Adaptive tuning: Off")}
               </Chip>
+              {protocol === "vless-reality" && tuning && kernelTuning && (
+                <Chip className="accent-chip">XanMod BBRv3</Chip>
+              )}
             </div>
             <CopyButton
               text={command}

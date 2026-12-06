@@ -128,6 +128,7 @@ function matchesVlessDeployment(
     actual.address === node.address &&
     actual.port === node.port &&
     actual.tuning === options.tuning &&
+    (actual.kernelTuning === true) === options.kernelTuning &&
     actual.fingerprint === options.fingerprint &&
     actual.realityTarget === resolvedTarget &&
     actual.version === version &&
@@ -275,8 +276,11 @@ export async function runOperation(
         const output = await run(
           deploymentScript(s, n, version, t.kind === "reapply", options),
         );
+        let rebootRequired = false;
         for (const line of output.split("\n")) {
-          if (
+          if (line.trim() === "KERNEL_REBOOT_REQUIRED=1") {
+            rebootRequired = true;
+          } else if (
             line.startsWith("Adaptive tuning: ") ||
             line.startsWith("Selected REALITY target: ")
           )
@@ -352,6 +356,15 @@ export async function runOperation(
             );
           })
           .immediate();
+        if (rebootRequired) {
+          checkpoint(
+            2,
+            "Rebooting VPS to activate XanMod LTS (BBRv3) kernel",
+          );
+          await run(
+            "nohup bash -c 'sleep 2 && systemctl reboot' >/dev/null 2>&1 &",
+          );
+        }
       } else {
         checkpoint(
           1,

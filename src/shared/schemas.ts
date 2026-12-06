@@ -174,6 +174,7 @@ const hysteriaDeploymentOptionsShape = {
 const vlessDeploymentOptionsShape = {
   protocol: z.literal("vless-reality"),
   tuning: z.boolean(),
+  kernelTuning: z.boolean().default(false),
   realityTarget: optionalDnsNameSchema,
   fingerprint: realityFingerprintSchema,
 };
@@ -205,9 +206,12 @@ export const hysteriaDeploymentOptionsSchema = z
   .refine(...echPinRefine)
   .transform(normalizeHysteriaDeploymentOptions);
 
-export const vlessDeploymentOptionsSchema = z.object(
-  vlessDeploymentOptionsShape,
-);
+export const vlessDeploymentOptionsSchema = z
+  .object(vlessDeploymentOptionsShape)
+  .transform((v) => ({
+    ...v,
+    kernelTuning: v.tuning && v.kernelTuning,
+  }));
 
 export const deploymentOptionsSchema = z.union([
   hysteriaDeploymentOptionsSchema,
@@ -226,10 +230,15 @@ export const hysteriaDeploymentRequestSchema = z
   .refine(...echPinRefine)
   .transform(normalizeHysteriaDeploymentOptions);
 
-export const vlessDeploymentRequestSchema = z.object({
-  ...vlessDeploymentOptionsShape,
-  version: xrayVersionSchema,
-});
+export const vlessDeploymentRequestSchema = z
+  .object({
+    ...vlessDeploymentOptionsShape,
+    version: xrayVersionSchema,
+  })
+  .transform((v) => ({
+    ...v,
+    kernelTuning: v.tuning && v.kernelTuning,
+  }));
 
 export const deploymentRequestSchema = z.union([
   hysteriaDeploymentRequestSchema,

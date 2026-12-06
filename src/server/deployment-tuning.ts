@@ -195,3 +195,60 @@ else
   tuning_log 'skipped because RAM and swap could not be read'
 fi
 `;
+
+export const xanmodKernelTuningScript = String.raw`
+tuning_log() { printf 'Adaptive tuning: %s\n' "$1"; }
+
+kernel_reboot_required=0
+if uname -r | grep -qi xanmod; then
+  tuning_log "XanMod kernel already active ($(uname -r))"
+elif [[ "$(uname -m)" != "x86_64" ]]; then
+  tuning_log "XanMod kernel skipped (x86_64 required; host is $(uname -m))"
+elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet; then
+  tuning_log "XanMod kernel skipped (container virtualization cannot replace kernel)"
+elif python3 -c "import glob,sys; p=glob.glob('/sys/firmware/efi/efivars/SecureBoot-*'); sys.exit(0 if p and open(p[0],'rb').read()[-1:]==b'\x01' else 1)" 2>/dev/null; then
+  tuning_log "XanMod kernel skipped (UEFI Secure Boot is enabled)"
+else
+  xanmod_abi=$(python3 - <<'PY'
+flags = set()
+with open('/proc/cpuinfo') as f:
+    for line in f:
+        if line.startswith('flags'):
+            flags.update(line.split(':', 1)[1].split())
+            break
+v2 = {'cx16', 'lahf_lm', 'popcnt', 'sse4_1', 'sse4_2', 'ssse3'}
+v3 = v2 | {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave'}
+v4 = v3 | {'avx512f', 'avx512bw', 'avx512cd', 'avx512dq', 'avx512vl'}
+if v4 <= flags:
+    print('x64v4')
+elif v3 <= flags:
+    print('x64v3')
+elif v2 <= flags:
+    print('x64v2')
+PY
+)
+  if [[ -z "$xanmod_abi" ]]; then
+    tuning_log "XanMod kernel skipped (CPU does not meet x86-64-v2 requirement)"
+  elif ! command -v apt-get >/dev/null 2>&1; then
+    tuning_log "XanMod kernel skipped (apt-get unavailable)"
+  else
+    xanmod_pkg="linux-xanmod-lts-$xanmod_abi"
+    if (
+      if ! command -v gpg >/dev/null 2>&1; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates
+      fi
+      mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+      curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/xanmod-archive-keyring.gpg
+      printf 'deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main\n' > /etc/apt/sources.list.d/xanmod-release.list
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
+    ); then
+      kernel_reboot_required=1
+      tuning_log "installed $xanmod_pkg (BBRv3); VPS reboot scheduled"
+      echo 'KERNEL_REBOOT_REQUIRED=1'
+    else
+      tuning_log "XanMod kernel installation failed; continuing with stock kernel"
+    fi
+  fi
+fi
+`;

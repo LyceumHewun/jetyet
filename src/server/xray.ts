@@ -8,7 +8,10 @@ import {
 import { exhausted, userAllowed } from "./accounting";
 import { deriveVlessUuid, digest } from "./crypto";
 import type { Entity, Store } from "./db";
-import { adaptiveTcpTuningScript } from "./deployment-tuning";
+import {
+  adaptiveTcpTuningScript,
+  xanmodKernelTuningScript,
+} from "./deployment-tuning";
 import { execute, quote, withHost } from "./ssh";
 
 export const XRAY_API_PORT = 10085;
@@ -28,6 +31,7 @@ export function vlessNodeDeploymentOptions(
   return vlessDeploymentOptionsSchema.parse({
     protocol: "vless-reality",
     tuning: node.tuning === true,
+    kernelTuning: node.tuning === true && node.kernelTuning === true,
     realityTarget:
       typeof node.realityTarget === "string" ? node.realityTarget : "",
     fingerprint:
@@ -240,6 +244,7 @@ export function xrayDeploymentScript(
   version: string,
   reapply = false,
   rawOptions: VlessDeploymentOptions = vlessNodeDeploymentOptions(node),
+  manual = false,
 ) {
   const options = vlessDeploymentOptionsSchema.parse(rawOptions);
   if (!/^v\d+\.\d+\.\d+$/.test(version))
@@ -280,6 +285,7 @@ export function xrayDeploymentScript(
     version,
     deploymentId,
     tuning: options.tuning,
+    kernelTuning: options.kernelTuning,
     fingerprint: options.fingerprint,
     realityTarget: options.realityTarget,
     phase: "ready",
@@ -480,7 +486,16 @@ with open('/etc/jetyet/xray/manifest.json.next', 'w') as f:
 os.replace('/etc/jetyet/xray/manifest.json.next', '/etc/jetyet/xray/manifest.json')
 PY
 rm -f /etc/jetyet/xray/manifest.previous.json
+${options.tuning && options.kernelTuning ? xanmodKernelTuningScript : ""}
 echo 'Deployment verified'
+${
+  manual && options.tuning && options.kernelTuning
+    ? `if test "\${kernel_reboot_required:-0}" = 1; then
+  echo 'Rebooting VPS in 3 seconds to activate XanMod LTS (BBRv3) kernel...'
+  nohup bash -c 'sleep 3 && systemctl reboot' >/dev/null 2>&1 &
+fi`
+    : ""
+}
 `;
 }
 

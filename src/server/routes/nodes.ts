@@ -59,7 +59,7 @@ export function registerNodesRoutes({ app, s, entity }: Routes) {
       JSON.parse(link.request),
     );
     c.header("X-Content-Type-Options", "nosniff");
-    return c.text(deploymentScript(s, n, version, false, options));
+    return c.text(deploymentScript(s, n, version, false, options, true));
   });
 
   app.post("/api/nodes", async (c) => {

@@ -1315,6 +1315,7 @@ export type NodeOperationPayload =
       version: string;
       protocol: "vless-reality";
       tuning: boolean;
+      kernelTuning: boolean;
       realityTarget: string;
       fingerprint: RealityFingerprint;
     };
@@ -1357,6 +1358,9 @@ export function OperationForm({
     ),
     [tuning, setTuning] = useState<boolean>(
       isVerified ? Boolean(node.tuning) : false,
+    ),
+    [kernelTuning, setKernelTuning] = useState<boolean>(
+      isVerified ? Boolean(node.tuning && node.kernelTuning) : false,
     ),
     [tlsSecurity, setTlsSecurity] = useState<TlsSecurityMode>(
       hasDeployOptions ? "pinned" : currentTlsSecurity,
@@ -1489,6 +1493,7 @@ export function OperationForm({
               version: trimmedVersion,
               protocol: "vless-reality",
               tuning,
+              kernelTuning: tuning && kernelTuning,
               realityTarget: nextTarget,
               fingerprint,
             })
@@ -1656,13 +1661,48 @@ export function OperationForm({
                   <Field
                     label={translate("Adaptive performance tuning")}
                     hint={translate(
-                      "Optional and off by default. May enable kernel TCP BBR, raise TCP buffers, and add swap on low-memory VPS when host conditions allow.",
+                      "Optional and off by default. Enables BBR + live fq pacing, RAM-tiered high-BDP TCP buffers (up to 64 MiB), low-latency TCP knobs, and swap on low-memory VPS.",
                     )}
                   >
-                    <Checkbox checked={tuning} onChange={setTuning}>
+                    <Checkbox
+                      checked={tuning}
+                      onChange={(checked) => {
+                        setTuning(checked);
+                        if (!checked) setKernelTuning(false);
+                      }}
+                    >
                       {translate("Enable adaptive performance tuning")}
                     </Checkbox>
                   </Field>
+                  <Field
+                    label={translate("Kernel optimization (XanMod LTS · BBRv3)")}
+                    hint={
+                      tuning
+                        ? translate(
+                            "Optional. Installs the official XanMod LTS kernel (native BBRv3 + MGLRU) on compatible x86_64 VPS and automatically reboots the VPS after deployment. Safely skipped on ARM64, containers, or Secure Boot hosts.",
+                          )
+                        : translate(
+                            "Requires adaptive performance tuning to be enabled.",
+                          )
+                    }
+                  >
+                    <Checkbox
+                      checked={tuning && kernelTuning}
+                      disabled={!tuning}
+                      onChange={setKernelTuning}
+                    >
+                      {translate(
+                        "Allow kernel modification (XanMod LTS BBRv3 + reboot VPS)",
+                      )}
+                    </Checkbox>
+                  </Field>
+                  {tuning && kernelTuning && (
+                    <p className="form-note warning">
+                      {translate(
+                        "Enabling XanMod LTS kernel optimization will automatically reboot this VPS after deployment completes, briefly interrupting all services on the host.",
+                      )}
+                    </p>
+                  )}
                 </section>
               </>
             )}

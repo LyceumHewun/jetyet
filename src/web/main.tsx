@@ -777,6 +777,7 @@ function App() {
                   ? {
                       realityTarget: payload.realityTarget,
                       fingerprint: payload.fingerprint,
+                      kernelTuning: payload.kernelTuning,
                     }
                   : {
                       congestion: payload.congestion,
@@ -1655,6 +1656,16 @@ function App() {
                                                           )}
                                                         </Chip>
                                                       )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      tNode.tuning &&
+                                                      tNode.kernelTuning && (
+                                                        <Chip className="accent-chip">
+                                                          XanMod BBRv3
+                                                        </Chip>
+                                                      )}
                                                   </>
                                                 ) : (
                                                   <>
@@ -1684,6 +1695,16 @@ function App() {
                                                           {translate(
                                                             "Adaptive tuning",
                                                           )}
+                                                        </Chip>
+                                                      )}
+                                                    {(tNode.version ||
+                                                      (tNode.status &&
+                                                        tNode.status !==
+                                                          "draft")) &&
+                                                      tNode.tuning &&
+                                                      tNode.kernelTuning && (
+                                                        <Chip className="accent-chip">
+                                                          XanMod BBRv3
                                                         </Chip>
                                                       )}
                                                     {(tNode.version ||

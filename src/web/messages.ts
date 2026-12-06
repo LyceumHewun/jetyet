@@ -866,6 +866,17 @@ export const zhHans = {
   "Management host Xray binary was not found":
     "未找到控制面宿主机 Xray 二进制文件",
   "VLESS REALITY settings are incomplete": "VLESS REALITY 配置不完整",
+  "Optional and off by default. Enables BBR + live fq pacing, RAM-tiered high-BDP TCP buffers (up to 64 MiB), low-latency TCP knobs, and swap on low-memory VPS.":
+    "可选且默认关闭。启用 BBR + 实时 fq 限速整形、按内存分档的高 BDP TCP 缓冲区（最高 64 MiB）、低延迟 TCP 参数与低内存 VPS 自动 swap。",
+  "Kernel optimization (XanMod LTS · BBRv3)": "内核级优化（XanMod LTS · BBRv3）",
+  "Optional. Installs the official XanMod LTS kernel (native BBRv3 + MGLRU) on compatible x86_64 VPS and automatically reboots the VPS after deployment. Safely skipped on ARM64, containers, or Secure Boot hosts.":
+    "可选。在兼容的 x86_64 VPS 上安装官方 XanMod LTS 内核（原生 BBRv3 + MGLRU）并在部署完成后自动重启 VPS；ARM64、容器虚拟化或开启 Secure Boot 时自动安全跳过。",
+  "Requires adaptive performance tuning to be enabled.":
+    "需要先启用自适应性能调优。",
+  "Allow kernel modification (XanMod LTS BBRv3 + reboot VPS)":
+    "允许修改内核（安装 XanMod LTS BBRv3 并自动重启 VPS）",
+  "Enabling XanMod LTS kernel optimization will automatically reboot this VPS after deployment completes, briefly interrupting all services on the host.":
+    "启用 XanMod LTS 内核优化后，部署完成将自动重启此 VPS，期间该主机上的所有服务会短暂中断约 30 秒。",
 } as const;
 
 export type Message = keyof typeof zhHans;

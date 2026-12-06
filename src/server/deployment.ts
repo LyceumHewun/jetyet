@@ -227,10 +227,11 @@ export function deploymentScript(
   version: string,
   reapply = false,
   rawOptions: DeploymentOptionsInput = nodeDeploymentOptions(n),
+  manual = false,
 ) {
   const options = deploymentOptionsSchema.parse(rawOptions);
   if (options.protocol === "vless-reality") {
-    return xrayDeploymentScript(s, n, version, reapply, options);
+    return xrayDeploymentScript(s, n, version, reapply, options, manual);
   }
   const previousOptions = nodeDeploymentOptions(n);
   if (previousOptions.protocol !== "hysteria2") {
