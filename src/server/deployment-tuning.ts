@@ -246,8 +246,11 @@ PY
       if (
         (command -v gpg >/dev/null 2>&1 && test -e /etc/ssl/certs/ca-certificates.crt || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpg ca-certificates)) &&
         mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d &&
+        chmod 755 /etc/apt/keyrings /etc/apt/sources.list.d &&
         curl -fLsS --retry 2 --max-time 60 https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
+        chmod 644 /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
         printf 'deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] https://deb.xanmod.org %s main\n' "$xanmod_codename" > /etc/apt/sources.list.d/xanmod-release.list &&
+        chmod 644 /etc/apt/sources.list.d/xanmod-release.list &&
         apt-get update -qq &&
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$xanmod_pkg"
       ) 2>"$xanmod_err_file"; then
