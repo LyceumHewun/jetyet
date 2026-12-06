@@ -699,11 +699,13 @@ export function EntityForm({
               : hostFreeFor("vless-reality")
                 ? "vless-reality"
                 : "hysteria2";
+      const initialHostId = defaults?.hostId || hostFreeFor(initialProtocol);
+      const initialHost = state.hosts.find((h) => h.id === initialHostId);
       return {
-        hostId: defaults?.hostId || hostFreeFor(initialProtocol),
+        hostId: initialHostId,
         protocol: initialProtocol,
         name: "",
-        address: "",
+        address: initialHost?.address || "",
         port: 443,
         hopping: "",
         hopInterval: 30,
@@ -1098,10 +1100,23 @@ export function EntityForm({
                             const nextProto = free.includes(currentProto)
                               ? currentProto
                               : free[0] || currentProto;
+                            const prevHost = state.hosts.find(
+                              (h) => h.id === data.hostId,
+                            );
+                            const nextHost = state.hosts.find(
+                              (h) => h.id === nextHostId,
+                            );
+                            const shouldSyncAddress =
+                              !row &&
+                              (!data.address ||
+                                data.address === prevHost?.address);
                             setData({
                               ...data,
                               hostId: nextHostId,
                               protocol: nextProto,
+                              ...(shouldSyncAddress
+                                ? { address: nextHost?.address || "" }
+                                : {}),
                               ...(nextProto === "vless-reality"
                                 ? { hopping: "", hopInterval: 30 }
                                 : {}),
